@@ -14,7 +14,8 @@
 | File names | `‮gpj.exe` (right-to-left override) to disguise a file | Bidi and control characters rejected in names Linden creates |
 | Model output | Overlong, empty, or path-like folder names | Structured output, then the same validation as above |
 | Symbolic links in watched folders | A folder named like the target is really a link to `/` or `~/Library` | Destination resolution refuses symbolic links |
-| Files still being written | Moving a half-downloaded file | Wait for files to settle; honour Finder's busy marker and `.part` files |
+| Files still being written | Moving a half-downloaded file | Honour Finder's busy marker and browser partial-download files; the watcher also waits until a file's snapshot has stayed the same for 2 seconds |
+| Config tampering or loss | A damaged or newer config file wipes the user's rules | Config is `0600`, written atomically; a damaged or newer-version file is reported and left untouched |
 | Concurrent changes | File edited or replaced between plan and execute | `FileSnapshot` (device, inode, size, nanosecond mtime) taken at planning and re-checked right before acting and before Undo |
 | Destination races | A file appears at the destination after planning | Moves use `renamex_np(RENAME_EXCL)` (atomic, fails if it exists); cross-volume copies use `COPYFILE_EXCL`. Linden never overwrites |
 | Link swaps | A destination folder is replaced by a symbolic link after planning | Every existing folder between the boundary and the destination is checked with `lstat` before moving |

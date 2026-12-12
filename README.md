@@ -33,6 +33,7 @@ swift build
 L=.build/debug/linden
 $L dry-run ~/Downloads docs/examples/downloads.rules.json        # preview only, changes nothing
 $L run ~/Downloads docs/examples/downloads.rules.json --yes      # do it, recording every change
+$L watch ~/Downloads docs/examples/downloads.rules.json --yes    # keep organizing as files arrive (Ctrl-C stops)
 $L history                                                       # what changed
 $L undo <entry-id>                                               # put one change back, if still safe
 ```

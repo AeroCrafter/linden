@@ -1,0 +1,136 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import CoreServices
+import Foundation
+
+/// Watches folders with FSEvents and reports which watched folder changed.
+/// All callbacks arrive on the given queue.
+final class FSEventsWatcher: @unchecked Sendable {   // confined to `queue`
+    private let queue: DispatchQueue
+    private let onChange: (URL) -> Void
+    private var stream: FSEventStreamRef?
+    /// FSEvents reports real paths (/private/var/…), so each root is matched
+    /// by its real path and reported by the URL it was configured with.
+    private var roots: [(realPath: String, url: URL)] = []
+
+    init(queue: DispatchQueue, onChange: @escaping (URL) -> Void) {
+        self.queue = queue
+        self.onChange = onChange
+    }
+
+    deinit { stop() }
+
+    func watch(_ urls: [URL]) {
+        stop()
+        roots = urls.compactMap { url in
+            guard let real = realpath(url.path, nil) else { return nil }
+            defer { free(real) }
+            return (String(cString: real), url)
+        }
+        guard !roots.isEmpty else { return }
+
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                           retain: nil, release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, _, paths, _, _ in
+            guard let info else { return }
+            let watcher = Unmanaged<FSEventsWatcher>.fromOpaque(info).takeUnretainedValue()
+            let changed = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
+            watcher.handle(changed)
+        }
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents
+                                             | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot)
+        guard let created = FSEventStreamCreate(nil, callback, &context, roots.map(\.realPath) as CFArray,
+                                                FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.2, flags) else { return }
+        stream = created
+        FSEventStreamSetDispatchQueue(created, queue)
+        FSEventStreamStart(created)
+    }
+
+    func stop() {
+        guard let stream else { return }
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        self.stream = nil
+    }
+
+    private func handle(_ paths: [String]) {
+        var reported = Set<String>()
+        for path in paths {
+            for root in roots where !reported.contains(root.realPath)
+                && (path == root.realPath || path.hasPrefix(root.realPath + "/")) {
+                reported.insert(root.realPath)
+                onChange(root.url)
+            }
+        }
+    }
+}
+
+/// Runs rules automatically: FSEvents marks folders as changed, and a timer
+/// processes them once their files have settled. Everything runs on one
+/// private serial queue, which is what makes the unchecked Sendable safe.
+public final class AutomationService: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "linden.automation")
+    private let automation: FolderAutomation
+    private let tickInterval: TimeInterval
+    private let onReport: @Sendable (RunReport) -> Void
+    private var watcher: FSEventsWatcher?
+    private var folders: [WatchedFolder] = []
+    private var isRunning = false
+    private var tickScheduled = false
+
+    public init(runner: PlanRunner, settleDelay: TimeInterval = 2,
+                onReport: @escaping @Sendable (RunReport) -> Void = { _ in }) {
+        automation = FolderAutomation(runner: runner, settleDelay: settleDelay)
+        tickInterval = max(0.1, settleDelay / 2)
+        self.onReport = onReport
+    }
+
+    public func setFolders(_ newFolders: [WatchedFolder]) {
+        queue.async { [self] in
+            folders = newFolders
+            automation.setFolders(newFolders)
+            if isRunning { watchEnabledFolders() }
+        }
+    }
+
+    public func start() {
+        queue.async { [self] in
+            guard !isRunning else { return }
+            isRunning = true
+            watcher = FSEventsWatcher(queue: queue) { [weak self] root in self?.changed(root) }
+            watchEnabledFolders()
+        }
+    }
+
+    /// Stops watching and waits for any run in progress to finish.
+    public func stop() {
+        queue.sync {
+            isRunning = false
+            watcher?.stop()
+            watcher = nil
+        }
+    }
+
+    private func watchEnabledFolders() {
+        watcher?.watch(folders.filter(\.isEnabled).map(\.url))
+    }
+
+    private func changed(_ root: URL) {
+        automation.markChanged(root)
+        scheduleTick()
+    }
+
+    private func scheduleTick() {
+        guard isRunning, !tickScheduled else { return }
+        tickScheduled = true
+        queue.asyncAfter(deadline: .now() + tickInterval) { [weak self] in
+            guard let self, isRunning else { return }
+            tickScheduled = false
+            for report in automation.process(now: Date()) { onReport(report) }
+            if automation.hasPendingWork { scheduleTick() }
+        }
+    }
+}

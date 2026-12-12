@@ -8,6 +8,7 @@ import LindenCore
 // Command-line companion to the app.
 //   linden dry-run <folder> <rules.json>         show what the rules would do (changes nothing)
 //   linden run <folder> <rules.json> --yes       do it, recording every change
+//   linden watch <folder> <rules.json> --yes     keep doing it as files arrive (Ctrl-C to stop)
 //   linden history [count]                       list recent changes
 //   linden undo <entry-id>                       reverse one change, if still safe
 //   linden check-name <root> <folder-name>       check a folder name against the safety rules
@@ -27,6 +28,7 @@ func usage() -> Never {
     usage:
       linden dry-run <folder> <rules.json>
       linden run <folder> <rules.json> --yes
+      linden watch <folder> <rules.json> --yes
       linden history [count]
       linden undo <entry-id>
       linden check-name <root-folder> <folder-name>
@@ -114,6 +116,40 @@ case ("run", 3), ("run", 4):
     }
     print("\n\(report.applied.count) done, \(report.failures.count) failed. Undo any change with `linden undo <id>`; see `linden history`.")
     if !report.failures.isEmpty { exit(1) }
+
+case ("watch", 3), ("watch", 4):
+    guard arguments.count == 4, arguments[3] == "--yes" else {
+        fail("`watch` changes files. Preview with `linden dry-run`, then add --yes to go ahead.", code: 64)
+    }
+    let root = expand(arguments[1])
+    let rules: [Rule]
+    do {
+        rules = try JSONDecoder().decode([Rule].self, from: Data(contentsOf: expand(arguments[2])))
+    } catch {
+        fail(String(describing: error))
+    }
+    let service = AutomationService(runner: PlanRunner(history: openHistory())) { report in
+        for entry in report.applied {
+            let verb = entry.kind == .move ? "moved  " : "trashed"
+            let name = (entry.originalPath as NSString).lastPathComponent
+            print("\(timestamp.string(from: entry.date))  \(verb) \(name)  →  \(entry.resultPath)")
+        }
+        for failure in report.failures {
+            print("failed \(failure.source.lastPathComponent)  (\(failure.reason))")
+        }
+    }
+    service.setFolders([WatchedFolder(url: root, rules: rules)])
+    service.start()
+    print("Watching \(root.path). Press Ctrl-C to stop.")
+    signal(SIGINT, SIG_IGN)
+    let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+    interrupt.setEventHandler {
+        service.stop()
+        print("\nStopped.")
+        exit(0)
+    }
+    interrupt.resume()
+    dispatchMain()
 
 case ("history", 1), ("history", 2):
     let count = arguments.count == 2 ? Int(arguments[1]) ?? 20 : 20
