@@ -1,0 +1,11 @@
+included:
+  - Sources
+  - Tests
+excluded:
+  - .build
+opt_in_rules:
+  - force_unwrapping
+  - implicitly_unwrapped_optional
+line_length:
+  warning: 140
+  error: 200

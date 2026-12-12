@@ -1,0 +1,21 @@
+// swift-tools-version: 6.2
+// Linden — open-source file organizer for macOS
+// SPDX-License-Identifier: GPL-3.0-or-later
+import PackageDescription
+
+let package = Package(
+    name: "Linden",
+    // macOS 26 is the first release with Apple's on-device Foundation Models.
+    platforms: [.macOS(.v26)],
+    products: [
+        .library(name: "LindenCore", targets: ["LindenCore"]),
+        .executable(name: "LindenApp", targets: ["LindenApp"]),
+        .executable(name: "linden", targets: ["linden"]),
+    ],
+    targets: [
+        .target(name: "LindenCore"),
+        .executableTarget(name: "LindenApp", dependencies: ["LindenCore"]),
+        .executableTarget(name: "linden", dependencies: ["LindenCore"]),
+        .testTarget(name: "LindenCoreTests", dependencies: ["LindenCore"]),
+    ]
+)
