@@ -99,9 +99,7 @@ struct MainView: View {
                 ContentUnavailableView("No folder selected", systemImage: "folder")
             }
         case .suggestions:
-            ContentUnavailableView("Suggestions", systemImage: "sparkles",
-                                   description: Text("On-device AI will suggest where unmatched files belong. "
-                                                     + "Nothing moves without your approval. Coming next."))
+            SuggestionsView(model: model)
         case .activity, nil:
             ActivityView(model: model)
         }

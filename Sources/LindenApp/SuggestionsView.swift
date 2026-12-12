@@ -1,0 +1,129 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import LindenCore
+import SwiftUI
+
+struct SuggestionsView: View {
+    let model: LindenModel
+    @State private var folderID: WatchedFolder.ID?
+
+    var body: some View {
+        Group {
+            if let reason = model.suggestionsUnavailableReason {
+                ContentUnavailableView("Suggestions aren't available", systemImage: "sparkles", description: Text(reason))
+            } else if model.folders.isEmpty {
+                ContentUnavailableView("Add a folder first", systemImage: "folder.badge.plus",
+                                       description: Text("Suggestions are made for files your rules don't cover."))
+            } else {
+                content
+            }
+        }
+        .navigationTitle("Suggestions")
+        .onAppear { if folderID == nil { folderID = model.folders.first?.id } }
+    }
+
+    private var content: some View {
+        Form {
+            Section {
+                Picker("Folder", selection: $folderID) {
+                    ForEach(model.folders) { Text($0.url.lastPathComponent).tag(Optional($0.id)) }
+                }
+                HStack {
+                    Text("Apple Intelligence looks at files no rule matches and suggests where they belong. "
+                         + "It runs on this Mac, and nothing moves until you approve it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if model.isFindingSuggestions { ProgressView().controlSize(.small) }
+                    Button("Find Suggestions") {
+                        guard let folderID else { return }
+                        Task { await model.findSuggestions(in: folderID) }
+                    }
+                    .disabled(folderID == nil || model.isFindingSuggestions)
+                }
+            }
+
+            if let folderID {
+                let suggestions = model.suggestions(for: folderID)
+                if !suggestions.isEmpty {
+                    Section {
+                        ForEach(suggestions) { suggestion in
+                            SuggestionRow(suggestion: suggestion,
+                                          onApprove: { Task { await model.approve([suggestion.id], in: folderID) } },
+                                          onDismiss: { model.dismiss(suggestion.id, in: folderID) })
+                        }
+                    } header: {
+                        HStack {
+                            Text("\(suggestions.count) suggestions")
+                            Spacer()
+                            let confident = suggestions.filter { $0.confidence == .high }.map(\.id)
+                            Button("Approve \(confident.count) High-Confidence") {
+                                Task { await model.approve(confident, in: folderID) }
+                            }
+                            .disabled(confident.isEmpty)
+                        }
+                    }
+                }
+                let problems = model.suggestionProblems(for: folderID)
+                if !problems.isEmpty {
+                    Section("Skipped") {
+                        ForEach(problems, id: \.self) { problem in
+                            Label("\(problem.url.lastPathComponent): \(problem.message)", systemImage: "exclamationmark.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+struct SuggestionRow: View {
+    let suggestion: Suggestion
+    let onApprove: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(suggestion.source.lastPathComponent).fontWeight(.medium)
+                    Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                    Text(suggestion.folderName)
+                    if suggestion.isNewFolder { Badge(text: "New folder", color: .blue) }
+                    Badge(text: suggestion.confidence.rawValue.capitalized, color: color)
+                }
+                if !suggestion.reason.isEmpty {
+                    Text(suggestion.reason).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button("Dismiss", action: onDismiss)
+            Button("Approve", action: onApprove).buttonStyle(.borderedProminent)
+        }
+    }
+
+    private var color: Color {
+        switch suggestion.confidence {
+        case .high: .green
+        case .medium: .orange
+        case .low: .secondary
+        }
+    }
+}
+
+struct Badge: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.15), in: Capsule())
+            .foregroundStyle(color)
+    }
+}

@@ -9,6 +9,7 @@ import LindenCore
 //   linden dry-run <folder> <rules.json>         show what the rules would do (changes nothing)
 //   linden run <folder> <rules.json> --yes       do it, recording every change
 //   linden watch <folder> <rules.json> --yes     keep doing it as files arrive (Ctrl-C to stop)
+//   linden suggest <folder> <rules.json>         ask Apple Intelligence about unmatched files (changes nothing)
 //   linden history [count]                       list recent changes
 //   linden undo <entry-id>                       reverse one change, if still safe
 //   linden check-name <root> <folder-name>       check a folder name against the safety rules
@@ -29,6 +30,7 @@ func usage() -> Never {
       linden dry-run <folder> <rules.json>
       linden run <folder> <rules.json> --yes
       linden watch <folder> <rules.json> --yes
+      linden suggest <folder> <rules.json>
       linden history [count]
       linden undo <entry-id>
       linden check-name <root-folder> <folder-name>
@@ -137,6 +139,41 @@ case ("watch", 3), ("watch", 4):
         exit(0)
     }
     interrupt.resume()
+    dispatchMain()
+
+case ("suggest", 3):
+    guard case .available = AppleIntelligenceSuggester.availability else {
+        if case .unavailable(let reason) = AppleIntelligenceSuggester.availability { fail(reason) }
+        fail("Apple Intelligence isn't available.")
+    }
+    let root = expand(arguments[1])
+    let rules: [Rule]
+    do {
+        rules = try JSONDecoder().decode([Rule].self, from: Data(contentsOf: expand(arguments[2])))
+    } catch {
+        fail(String(describing: error))
+    }
+    // Top-level code runs on the main thread, so don't block it waiting:
+    // let the task finish, then exit from inside it.
+    Task {
+        do {
+            let result = try await SuggestionEngine(suggester: AppleIntelligenceSuggester()).suggest(root: root, rules: rules)
+            print("Suggestions for files no rule matches (nothing was changed)\n")
+            for suggestion in result.suggestions {
+                let badge = suggestion.isNewFolder ? " (new folder)" : ""
+                print("  \(suggestion.source.lastPathComponent)  →  \(suggestion.folderName)\(badge)   "
+                      + "[\(suggestion.confidence.rawValue)] \(suggestion.reason)")
+            }
+            for problem in result.problems {
+                print("  skip   \(problem.url.lastPathComponent)  (\(problem.message))")
+            }
+            print("\n\(result.suggestions.count) suggestions, \(result.problems.count) skipped")
+        } catch {
+            FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+            exit(1)
+        }
+        exit(0)
+    }
     dispatchMain()
 
 case ("history", 1), ("history", 2):

@@ -153,12 +153,16 @@ public struct Planner: Sendable {
         segments.reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
     }
 
-    /// "a.pdf", then "a 2.pdf", "a 3.pdf", … like Finder. Never overwrites.
     private func freeName(for file: FileInfo, in folder: URL, claimed: Set<String>) -> URL? {
-        let ext = (file.name as NSString).pathExtension
-        for number in 1...Self.maxConflictSuffix {
-            let name = number == 1 ? file.name
-                : ext.isEmpty ? "\(file.baseName) \(number)" : "\(file.baseName) \(number).\(ext)"
+        Self.freeName(file.name, in: folder, claimed: claimed, itemExists: itemExists)
+    }
+
+    /// "a.pdf", then "a 2.pdf", "a 3.pdf", … like Finder. Never overwrites.
+    static func freeName(_ fileName: String, in folder: URL, claimed: Set<String>, itemExists: (URL) -> Bool) -> URL? {
+        let ext = (fileName as NSString).pathExtension
+        let base = (fileName as NSString).deletingPathExtension
+        for number in 1...maxConflictSuffix {
+            let name = number == 1 ? fileName : ext.isEmpty ? "\(base) \(number)" : "\(base) \(number).\(ext)"
             let candidate = folder.appendingPathComponent(name, isDirectory: false)
             if !claimed.contains(candidate.path) && !itemExists(candidate) { return candidate }
         }

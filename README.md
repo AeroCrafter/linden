@@ -24,6 +24,7 @@ Requires macOS 26 or later and Xcode 26 (Swift 6.2+).
 ```sh
 swift run LindenApp
 scripts/check.sh   # everything CI runs: strict build, tests, pinned SwiftLint
+LINDEN_LIVE_MODEL_TESTS=1 swift test --filter AppleIntelligence   # optional: also test against the real on-device model
 ```
 
 Settings and history live in `~/Library/Application Support/Linden`. Set
@@ -42,6 +43,7 @@ L=.build/debug/linden
 $L dry-run ~/Downloads docs/examples/downloads.rules.json        # preview only, changes nothing
 $L run ~/Downloads docs/examples/downloads.rules.json --yes      # do it, recording every change
 $L watch ~/Downloads docs/examples/downloads.rules.json --yes    # keep organizing as files arrive (Ctrl-C stops)
+$L suggest ~/Downloads docs/examples/downloads.rules.json        # Apple Intelligence ideas for unmatched files (changes nothing)
 $L history                                                       # what changed
 $L undo <entry-id>                                               # put one change back, if still safe
 ```

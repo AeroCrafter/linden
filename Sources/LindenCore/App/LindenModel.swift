@@ -25,15 +25,24 @@ public final class LindenModel {
     public private(set) var configError: String?
     /// The latest problem to show the user; the view clears it.
     public var lastError: String?
+    /// Why AI suggestions can't be made on this Mac, if they can't.
+    public let suggestionsUnavailableReason: String?
+    public private(set) var isFindingSuggestions = false
+    private var suggestionResults: [WatchedFolder.ID: SuggestionResult] = [:]
 
     @ObservationIgnored private let config: ConfigStore
     @ObservationIgnored private let history: HistoryStore
     @ObservationIgnored private let service: AutomationService
+    @ObservationIgnored private let suggester: (any FolderSuggester)?
 
-    public init(config: ConfigStore, history: HistoryStore, service: AutomationService) {
+    public init(config: ConfigStore, history: HistoryStore, service: AutomationService,
+                suggester: (any FolderSuggester)? = nil, suggesterUnavailableReason: String? = nil) {
         self.config = config
         self.history = history
         self.service = service
+        self.suggester = suggester
+        suggestionsUnavailableReason = suggester == nil
+            ? (suggesterUnavailableReason ?? "AI suggestions aren't available.") : nil
         do {
             folders = try config.load()
         } catch {
@@ -62,8 +71,19 @@ public final class LindenModel {
         let service = AutomationService(runner: PlanRunner(history: history)) { _ in
             Task { @MainActor in relay.handler() }
         }
+        let suggester: (any FolderSuggester)?
+        let unavailableReason: String?
+        switch AppleIntelligenceSuggester.availability {
+        case .available:
+            suggester = AppleIntelligenceSuggester()
+            unavailableReason = nil
+        case .unavailable(let reason):
+            suggester = nil
+            unavailableReason = reason
+        }
         let model = LindenModel(config: ConfigStore(url: directory.appendingPathComponent("config.json")),
-                                history: history, service: service)
+                                history: history, service: service,
+                                suggester: suggester, suggesterUnavailableReason: unavailableReason)
         relay.handler = { [weak model] in model?.refreshActivity() }
         return model
     }
@@ -180,6 +200,50 @@ public final class LindenModel {
         refreshActivity()
         if case .failure(let error) = result { return error }
         return nil
+    }
+
+    // MARK: - AI suggestions
+
+    public func suggestions(for folderID: WatchedFolder.ID) -> [Suggestion] {
+        suggestionResults[folderID]?.suggestions ?? []
+    }
+
+    public func suggestionProblems(for folderID: WatchedFolder.ID) -> [SuggestionProblem] {
+        suggestionResults[folderID]?.problems ?? []
+    }
+
+    /// Asks the on-device model about files no rule matches. Moves nothing.
+    public func findSuggestions(in folderID: WatchedFolder.ID) async {
+        guard let suggester, let folder = folders.first(where: { $0.id == folderID }) else { return }
+        isFindingSuggestions = true
+        defer { isFindingSuggestions = false }
+        do {
+            suggestionResults[folderID] = try await SuggestionEngine(suggester: suggester)
+                .suggest(root: folder.url, rules: folder.rules)
+        } catch {
+            lastError = "Couldn't look for suggestions: \(error.localizedDescription)"
+        }
+    }
+
+    /// Moves the approved files through the normal runner (every safety
+    /// check, history, Undo) and clears them from the list.
+    public func approve(_ suggestionIDs: [Suggestion.ID], in folderID: WatchedFolder.ID) async {
+        guard let folder = folders.first(where: { $0.id == folderID }) else { return }
+        let ids = Set(suggestionIDs)
+        let steps = suggestions(for: folderID).filter { ids.contains($0.id) }.map { $0.plannedStep(root: folder.url) }
+        guard !steps.isEmpty else { return }
+        let report = await service.perform { runner in runner.execute(Plan(steps: steps)) }
+        suggestionResults[folderID]?.suggestions.removeAll { ids.contains($0.id) }
+        refreshActivity()
+        if !report.failures.isEmpty {
+            lastError = report.failures
+                .map { "\($0.source.lastPathComponent): \($0.reason.explanation)" }
+                .joined(separator: "\n")
+        }
+    }
+
+    public func dismiss(_ suggestionID: Suggestion.ID, in folderID: WatchedFolder.ID) {
+        suggestionResults[folderID]?.suggestions.removeAll { $0.id == suggestionID }
     }
 
     public func refreshActivity() {

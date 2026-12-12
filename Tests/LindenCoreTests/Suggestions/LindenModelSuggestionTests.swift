@@ -1,0 +1,83 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import Testing
+@testable import LindenCore
+
+@MainActor
+@Suite("LindenModel: AI suggestions wait for approval")
+struct LindenModelSuggestionTests {
+    let fixture: ExecutionFixture
+
+    init() throws {
+        fixture = try ExecutionFixture()
+    }
+
+    func makeModel(suggester: (any FolderSuggester)?, unavailableReason: String? = nil) throws -> (LindenModel, WatchedFolder.ID) {
+        let model = LindenModel(config: ConfigStore(url: fixture.tmp.url.appendingPathComponent("config.json")),
+                                history: fixture.store, service: AutomationService(runner: fixture.runner),
+                                suggester: suggester, suggesterUnavailableReason: unavailableReason)
+        model.addFolder(fixture.root)
+        let id = try #require(model.folders.first?.id)
+        fixture.rules.forEach { model.saveRule($0, in: id) }
+        return (model, id)
+    }
+
+    let travel = ScriptedSuggester { _, _ in FolderProposal(folder: "Travel", confidence: .high, reason: "A trip.") }
+
+    @Test("Finding suggestions moves nothing")
+    func findMovesNothing() async throws {
+        let (model, id) = try makeModel(suggester: travel)
+        let file = try fixture.write("flight.txt")
+        await model.findSuggestions(in: id)
+        #expect(model.suggestions(for: id).map(\.source.lastPathComponent) == ["flight.txt"])
+        #expect(fixture.exists(file))
+        #expect(model.activity.isEmpty)
+    }
+
+    @Test("Approving moves the file, records it in Activity, and clears the suggestion")
+    func approve() async throws {
+        let (model, id) = try makeModel(suggester: travel)
+        try fixture.write("flight.txt")
+        await model.findSuggestions(in: id)
+        let suggestion = try #require(model.suggestions(for: id).first)
+
+        await model.approve([suggestion.id], in: id)
+        #expect(fixture.exists(fixture.root.appendingPathComponent("Travel/flight.txt")))
+        #expect(model.activity.first?.ruleName == "AI suggestion")
+        #expect(model.suggestions(for: id).isEmpty)
+    }
+
+    @Test("Dismissing removes a suggestion without touching the file")
+    func dismiss() async throws {
+        let (model, id) = try makeModel(suggester: travel)
+        let file = try fixture.write("flight.txt")
+        await model.findSuggestions(in: id)
+        let suggestion = try #require(model.suggestions(for: id).first)
+
+        model.dismiss(suggestion.id, in: id)
+        #expect(model.suggestions(for: id).isEmpty)
+        #expect(fixture.exists(file))
+    }
+
+    @Test("Without Apple Intelligence the reason is shown and nothing is asked")
+    func unavailable() async throws {
+        let (model, id) = try makeModel(suggester: nil, unavailableReason: "Turn on Apple Intelligence.")
+        try fixture.write("flight.txt")
+        await model.findSuggestions(in: id)
+        #expect(model.suggestionsUnavailableReason == "Turn on Apple Intelligence.")
+        #expect(model.suggestions(for: id).isEmpty)
+    }
+
+    @Test("Problems from the model are kept for the user to see")
+    func problemsShown() async throws {
+        let hostile = ScriptedSuggester { _, _ in FolderProposal(folder: "../../.ssh", confidence: .high, reason: "") }
+        let (model, id) = try makeModel(suggester: hostile)
+        try fixture.write("flight.txt")
+        await model.findSuggestions(in: id)
+        #expect(model.suggestions(for: id).isEmpty)
+        #expect(model.suggestionProblems(for: id).count == 1)
+    }
+}
