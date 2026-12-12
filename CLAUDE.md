@@ -15,7 +15,7 @@ and private, a full windowed app, test-driven, secure by default.
 ## Workflow
 
 - Test first: add a failing test, see it fail, then write the code.
-- `swift build` and `swift test` from the repository root must pass.
+- `scripts/check.sh` (strict build, tests, pinned SwiftLint) must pass before pushing; CI runs the same steps.
 - File-system tests use a fresh temporary directory, never real user folders.
 - When reusing Forel code, follow "Reusing code from Forel" in
   `docs/OBJECTIVES.md` (strip Pro gating, keep GPL notices, record it in

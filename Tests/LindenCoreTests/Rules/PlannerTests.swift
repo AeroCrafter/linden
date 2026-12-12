@@ -116,19 +116,20 @@ struct DryRunTests {
     @Test("Scans the folder's top level and plans without changing anything")
     func endToEnd() throws {
         let tmp = try TempDir()
-        let fm = FileManager.default
+        let fileManager = FileManager.default
         try Data("x".utf8).write(to: tmp.url.appendingPathComponent("invoice.pdf"))
         try Data("x".utf8).write(to: tmp.url.appendingPathComponent("notes.txt"))
         try Data("x".utf8).write(to: tmp.url.appendingPathComponent("file.crdownload"))
-        try fm.createDirectory(at: tmp.url.appendingPathComponent("Sub"), withIntermediateDirectories: false)
+        try fileManager.createDirectory(at: tmp.url.appendingPathComponent("Sub"), withIntermediateDirectories: false)
         try Data("x".utf8).write(to: tmp.url.appendingPathComponent("Sub/deep.pdf"))
-        try fm.createSymbolicLink(at: tmp.url.appendingPathComponent("link.pdf"), withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
+        try fileManager.createSymbolicLink(at: tmp.url.appendingPathComponent("link.pdf"),
+                                           withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
 
         let rules = [Rule(name: "PDFs", conditions: [.extensionIs(anyOf: ["pdf", "crdownload"])],
                           action: .moveToSubfolder(template: "Documents"))]
-        let before = try fm.contentsOfDirectory(atPath: tmp.url.path).sorted()
+        let before = try fileManager.contentsOfDirectory(atPath: tmp.url.path).sorted()
         let plan = try DryRun.plan(root: tmp.url, rules: rules, now: fixedNow, calendar: utcCalendar)
-        let after = try fm.contentsOfDirectory(atPath: tmp.url.path).sorted()
+        let after = try fileManager.contentsOfDirectory(atPath: tmp.url.path).sorted()
 
         #expect(before == after)   // nothing touched
         #expect(plan.steps.map { $0.source.lastPathComponent } == ["invoice.pdf"])

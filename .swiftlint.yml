@@ -6,6 +6,14 @@ excluded:
 opt_in_rules:
   - force_unwrapping
   - implicitly_unwrapped_optional
+disabled_rules:
+  # Trailing commas in multi-line literals are deliberate: Swift allows them
+  # and they keep diffs to one line when an item is added.
+  - trailing_comma
+identifier_name:
+  excluded:
+    - id
+    - to   # argument labels such as move(to:) read naturally
 line_length:
   warning: 140
   error: 200

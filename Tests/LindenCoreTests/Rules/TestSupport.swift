@@ -10,7 +10,7 @@ let fixedNow = Date(timeIntervalSince1970: 1_773_482_400)
 
 var utcCalendar: Calendar {
     var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = TimeZone(identifier: "UTC")!
+    calendar.timeZone = .gmt
     return calendar
 }
 
