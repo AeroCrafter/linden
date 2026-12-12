@@ -1,0 +1,164 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+
+/// One change Linden made to the file system.
+public struct HistoryEntry: Hashable, Sendable, Identifiable {
+    public enum Kind: String, Sendable { case move, trash }
+    public enum Status: String, Sendable { case applied, undone }
+
+    public let id: UUID
+    public let runID: UUID
+    public let date: Date
+    public let ruleName: String
+    public let kind: Kind
+    public let originalPath: String
+    public let resultPath: String
+    /// The file as it was right after the change; Undo requires it unchanged.
+    public let snapshot: FileSnapshot
+    /// Folders created for this move, outermost first; Undo removes them if empty.
+    public let createdFolders: [String]
+    public var status: Status
+
+    public init(id: UUID, runID: UUID, date: Date, ruleName: String, kind: Kind, originalPath: String,
+                resultPath: String, snapshot: FileSnapshot, createdFolders: [String], status: Status) {
+        self.id = id
+        self.runID = runID
+        self.date = date
+        self.ruleName = ruleName
+        self.kind = kind
+        self.originalPath = originalPath
+        self.resultPath = resultPath
+        self.snapshot = snapshot
+        self.createdFolders = createdFolders
+        self.status = status
+    }
+}
+
+/// Persists history in SQLite. Schema changes are numbered migrations,
+/// tracked with `PRAGMA user_version`.
+public final class HistoryStore {
+    static let currentSchemaVersion = 1
+    private let database: SQLiteDatabase
+
+    /// Opens (creating if needed) the store at `url`. The containing folder
+    /// is created readable by the owner only.
+    public init(url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        database = try SQLiteDatabase(path: url.path)
+        try migrate()
+    }
+
+    private init(database: SQLiteDatabase) throws {
+        self.database = database
+        try migrate()
+    }
+
+    /// A throwaway store, for tests and previews.
+    public static func inMemory() throws -> HistoryStore {
+        try HistoryStore(database: SQLiteDatabase(path: ":memory:"))
+    }
+
+    /// The default location: ~/Library/Application Support/Linden/history.sqlite
+    public static func defaultURL() throws -> URL {
+        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("Linden", isDirectory: true)
+            .appendingPathComponent("history.sqlite")
+    }
+
+    func schemaVersion() throws -> Int {
+        guard case .integer(let version) = try database.query("PRAGMA user_version").first?.first else { return 0 }
+        return Int(version)
+    }
+
+    private func migrate() throws {
+        let migrations: [Int: String] = [
+            1: """
+            CREATE TABLE history (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                date REAL NOT NULL,          -- seconds since 2001-01-01 (Foundation reference date)
+                rule_name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                original_path TEXT NOT NULL,
+                result_path TEXT NOT NULL,
+                device INTEGER NOT NULL,
+                inode INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                modified_ns INTEGER NOT NULL,
+                created_folders TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            CREATE INDEX history_date ON history(date DESC);
+            """,
+        ]
+        var version = try schemaVersion()
+        while version < Self.currentSchemaVersion {
+            let next = version + 1
+            guard let sql = migrations[next] else { throw SQLiteError(code: -1, message: "missing migration \(next)") }
+            try database.transaction {
+                try database.executeScript(sql)
+                try database.execute("PRAGMA user_version = \(next)")   // an Int, not user input
+            }
+            version = next
+        }
+    }
+
+    public func record(_ entry: HistoryEntry) throws {
+        let folders = String(bytes: try JSONEncoder().encode(entry.createdFolders), encoding: .utf8) ?? "[]"
+        try database.execute("""
+            INSERT INTO history (id, run_id, date, rule_name, kind, original_path, result_path,
+                                 device, inode, size, modified_ns, created_folders, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+                .text(entry.id.uuidString), .text(entry.runID.uuidString), .real(entry.date.timeIntervalSinceReferenceDate),
+                .text(entry.ruleName), .text(entry.kind.rawValue), .text(entry.originalPath), .text(entry.resultPath),
+                .integer(Int64(bitPattern: entry.snapshot.device)), .integer(Int64(bitPattern: entry.snapshot.inode)),
+                .integer(entry.snapshot.size), .integer(entry.snapshot.modifiedNanoseconds),
+                .text(folders), .text(entry.status.rawValue),
+            ])
+    }
+
+    public func entries(limit: Int) throws -> [HistoryEntry] {
+        try database.query("SELECT * FROM history ORDER BY date DESC, rowid DESC LIMIT ?", [.integer(Int64(limit))])
+            .compactMap(Self.decode)
+    }
+
+    public func entry(id: UUID) throws -> HistoryEntry? {
+        try database.query("SELECT * FROM history WHERE id = ?", [.text(id.uuidString)]).first.flatMap(Self.decode)
+    }
+
+    public func markUndone(id: UUID) throws {
+        try database.execute("UPDATE history SET status = ? WHERE id = ?",
+                             [.text(HistoryEntry.Status.undone.rawValue), .text(id.uuidString)])
+    }
+
+    /// Column order matches the CREATE TABLE above.
+    private static func decode(_ row: [SQLiteValue]) -> HistoryEntry? {
+        guard row.count == 13,
+              case .text(let id) = row[0], let id = UUID(uuidString: id),
+              case .text(let runID) = row[1], let runID = UUID(uuidString: runID),
+              case .real(let date) = row[2],
+              case .text(let ruleName) = row[3],
+              case .text(let kind) = row[4], let kind = HistoryEntry.Kind(rawValue: kind),
+              case .text(let original) = row[5],
+              case .text(let result) = row[6],
+              case .integer(let device) = row[7],
+              case .integer(let inode) = row[8],
+              case .integer(let size) = row[9],
+              case .integer(let modified) = row[10],
+              case .text(let folders) = row[11],
+              let createdFolders = try? JSONDecoder().decode([String].self, from: Data(folders.utf8)),
+              case .text(let status) = row[12], let status = HistoryEntry.Status(rawValue: status)
+        else { return nil }
+        return HistoryEntry(
+            id: id, runID: runID, date: Date(timeIntervalSinceReferenceDate: date), ruleName: ruleName, kind: kind,
+            originalPath: original, resultPath: result,
+            snapshot: FileSnapshot(device: UInt64(bitPattern: device), inode: UInt64(bitPattern: inode),
+                                   size: size, modifiedNanoseconds: modified),
+            createdFolders: createdFolders, status: status)
+    }
+}

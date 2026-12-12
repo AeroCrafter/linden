@@ -19,14 +19,18 @@ public struct FileInfo: Hashable, Sendable {
     public let modified: Date
     /// Still being written (see `FileReadiness`).
     public let isBusy: Bool
+    /// Identity and state on disk, for regular files read from disk.
+    public let snapshot: FileSnapshot?
 
-    public init(url: URL, type: EntryType, size: Int64, created: Date, modified: Date, isBusy: Bool) {
+    public init(url: URL, type: EntryType, size: Int64, created: Date, modified: Date, isBusy: Bool,
+                snapshot: FileSnapshot? = nil) {
         self.url = url
         self.type = type
         self.size = size
         self.created = created
         self.modified = modified
         self.isBusy = isBusy
+        self.snapshot = snapshot
     }
 
     /// Full file name, including the extension.
@@ -61,7 +65,8 @@ public struct FileInfo: Hashable, Sendable {
             size: Int64(values.fileSize ?? 0),
             created: created,
             modified: values.contentModificationDate ?? created,
-            isBusy: type == .regularFile && FileReadiness.isBusy(url, created: created, size: values.fileSize ?? 0)
+            isBusy: type == .regularFile && FileReadiness.isBusy(url, created: created, size: values.fileSize ?? 0),
+            snapshot: type == .regularFile ? FileSnapshot.take(url) : nil
         )
     }
 }

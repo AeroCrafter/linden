@@ -15,7 +15,18 @@
 | Model output | Overlong, empty, or path-like folder names | Structured output, then the same validation as above |
 | Symbolic links in watched folders | A folder named like the target is really a link to `/` or `~/Library` | Destination resolution refuses symbolic links |
 | Files still being written | Moving a half-downloaded file | Wait for files to settle; honour Finder's busy marker and `.part` files |
-| Concurrent changes | File replaced between plan and execute | Re-check identity before acting and before Undo |
+| Concurrent changes | File edited or replaced between plan and execute | `FileSnapshot` (device, inode, size, nanosecond mtime) taken at planning and re-checked right before acting and before Undo |
+| Destination races | A file appears at the destination after planning | Moves use `renamex_np(RENAME_EXCL)` (atomic, fails if it exists); cross-volume copies use `COPYFILE_EXCL`. Linden never overwrites |
+| Link swaps | A destination folder is replaced by a symbolic link after planning | Every existing folder between the boundary and the destination is checked with `lstat` before moving |
+| History privacy | History reveals file names and folders | SQLite file is `0600` in a `0700` folder under Application Support; never leaves the Mac |
+| Unrecorded changes | A move succeeds but history can't be written, so it can't be undone | The move is reverted and reported as a failure |
+
+## Known gaps (tracked)
+
+- A small window remains between the final re-check and the rename; an
+  attacker with write access to the folder could swap the file in it. The
+  rename still never overwrites, and Undo re-checks identity.
+- Cross-volume moves verify size, not content. A checksum comparison is planned.
 
 ## Out of scope (for now)
 

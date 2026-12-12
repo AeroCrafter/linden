@@ -22,10 +22,19 @@ on-device model suggests homes for everything else. Nothing leaves your Mac.
 Requires macOS 26 or later and Xcode 26 (Swift 6.2+).
 
 ```sh
-swift build
-swift test
 swift run LindenApp
-swift run linden dry-run ~/Downloads docs/examples/downloads.rules.json   # preview only, changes nothing
+scripts/check.sh   # everything CI runs: strict build, tests, pinned SwiftLint
+```
+
+Try the command-line tool:
+
+```sh
+swift build
+L=.build/debug/linden
+$L dry-run ~/Downloads docs/examples/downloads.rules.json        # preview only, changes nothing
+$L run ~/Downloads docs/examples/downloads.rules.json --yes      # do it, recording every change
+$L history                                                       # what changed
+$L undo <entry-id>                                               # put one change back, if still safe
 ```
 
 ## Contributing

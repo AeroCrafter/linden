@@ -6,15 +6,29 @@ import Foundation
 import LindenCore
 
 // Command-line companion to the app.
-//   linden dry-run ~/Downloads rules.json   show what the rules would do (changes nothing)
-//   linden check-name ~/Downloads "Tax 2026" check a folder name against Linden's safety rules
+//   linden dry-run <folder> <rules.json>         show what the rules would do (changes nothing)
+//   linden run <folder> <rules.json> --yes       do it, recording every change
+//   linden history [count]                       list recent changes
+//   linden undo <entry-id>                       reverse one change, if still safe
+//   linden check-name <root> <folder-name>       check a folder name against the safety rules
+//
+// History lives in ~/Library/Application Support/Linden/history.sqlite,
+// or in $LINDEN_HISTORY if set.
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+
+func fail(_ message: String, code: Int32 = 1) -> Never {
+    FileHandle.standardError.write(Data("error: \(message)\n".utf8))
+    exit(code)
+}
 
 func usage() -> Never {
     let text = """
     usage:
       linden dry-run <folder> <rules.json>
+      linden run <folder> <rules.json> --yes
+      linden history [count]
+      linden undo <entry-id>
       linden check-name <root-folder> <folder-name>
 
     """
@@ -22,8 +36,27 @@ func usage() -> Never {
     exit(64)  // EX_USAGE
 }
 
-func folderURL(_ path: String) -> URL {
-    URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+func expand(_ path: String) -> URL {
+    URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+}
+
+func openHistory() -> HistoryStore {
+    do {
+        let url = try ProcessInfo.processInfo.environment["LINDEN_HISTORY"].map(expand) ?? HistoryStore.defaultURL()
+        return try HistoryStore(url: url)
+    } catch {
+        fail("cannot open history: \(error)")
+    }
+}
+
+func makePlan(folder: String, rulesPath: String) -> (URL, Plan) {
+    let root = expand(folder)
+    do {
+        let rules = try JSONDecoder().decode([Rule].self, from: Data(contentsOf: expand(rulesPath)))
+        return (root.resolvingSymlinksInPath(), try DryRun.plan(root: root, rules: rules))
+    } catch {
+        fail(String(describing: error))
+    }
 }
 
 func describe(_ reason: SkipReason) -> String {
@@ -37,43 +70,93 @@ func describe(_ reason: SkipReason) -> String {
     }
 }
 
-func dryRun(folder: String, rulesPath: String) {
-    let root = folderURL(folder)
-    do {
-        let data = try Data(contentsOf: URL(fileURLWithPath: (rulesPath as NSString).expandingTildeInPath))
-        let rules = try JSONDecoder().decode([Rule].self, from: data)
-        let plan = try DryRun.plan(root: root, rules: rules)
-        print("Dry run of \(root.resolvingSymlinksInPath().path) (nothing was changed)\n")
-        for step in plan.steps {
-            switch step.operation {
-            case .move(let target):
-                print("  move   \(step.source.lastPathComponent)  →  \(target.path)   [\(step.ruleName)]")
-            case .trash:
-                print("  trash  \(step.source.lastPathComponent)   [\(step.ruleName)]")
-            }
+func printPlan(_ plan: Plan) {
+    for step in plan.steps {
+        switch step.operation {
+        case .move(let target):
+            print("  move   \(step.source.lastPathComponent)  →  \(target.path)   [\(step.ruleName)]")
+        case .trash:
+            print("  trash  \(step.source.lastPathComponent)   [\(step.ruleName)]")
         }
-        for skip in plan.skipped where skip.reason != .noMatchingRule {
-            print("  skip   \(skip.url.lastPathComponent)  (\(describe(skip.reason)))")
-        }
-        let unmatched = plan.skipped.filter { $0.reason == .noMatchingRule }.count
-        print("\n\(plan.steps.count) planned, \(plan.skipped.count - unmatched) skipped, \(unmatched) not matched by any rule")
-    } catch {
-        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
-        exit(1)
     }
+    for skip in plan.skipped where skip.reason != .noMatchingRule {
+        print("  skip   \(skip.url.lastPathComponent)  (\(describe(skip.reason)))")
+    }
+    let unmatched = plan.skipped.filter { $0.reason == .noMatchingRule }.count
+    print("\n\(plan.steps.count) planned, \(plan.skipped.count - unmatched) skipped, \(unmatched) not matched by any rule")
 }
 
-switch arguments.first {
-case "dry-run" where arguments.count == 3:
-    dryRun(folder: arguments[1], rulesPath: arguments[2])
-case "check-name" where arguments.count == 3:
+let timestamp: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    return formatter
+}()
+
+switch (arguments.first, arguments.count) {
+case ("dry-run", 3):
+    let (root, plan) = makePlan(folder: arguments[1], rulesPath: arguments[2])
+    print("Dry run of \(root.path) (nothing was changed)\n")
+    printPlan(plan)
+
+case ("run", 3), ("run", 4):
+    guard arguments.count == 4, arguments[3] == "--yes" else {
+        fail("`run` changes files. Preview with `linden dry-run`, then add --yes to go ahead.", code: 64)
+    }
+    let (root, plan) = makePlan(folder: arguments[1], rulesPath: arguments[2])
+    let report = PlanRunner(history: openHistory()).execute(plan)
+    print("Ran rules on \(root.path)\n")
+    for entry in report.applied {
+        let verb = entry.kind == .move ? "moved  " : "trashed"
+        print("  \(verb) \((entry.originalPath as NSString).lastPathComponent)  →  \(entry.resultPath)")
+    }
+    for failure in report.failures {
+        print("  failed \(failure.source.lastPathComponent)  (\(failure.reason))")
+    }
+    print("\n\(report.applied.count) done, \(report.failures.count) failed. Undo any change with `linden undo <id>`; see `linden history`.")
+    if !report.failures.isEmpty { exit(1) }
+
+case ("history", 1), ("history", 2):
+    let count = arguments.count == 2 ? Int(arguments[1]) ?? 20 : 20
+    let entries: [HistoryEntry]
     do {
-        let destination = try PathConfinement.destination(root: folderURL(arguments[1]), folderName: arguments[2])
+        entries = try openHistory().entries(limit: count)
+    } catch {
+        fail(String(describing: error))
+    }
+    if entries.isEmpty { print("No history yet.") }
+    for entry in entries {
+        let status = entry.status == .undone ? " (undone)" : ""
+        print("\(entry.id.uuidString)  \(timestamp.string(from: entry.date))  \(entry.kind.rawValue)  "
+              + "\(entry.originalPath)  →  \(entry.resultPath)\(status)")
+    }
+
+case ("undo", 2):
+    guard let id = UUID(uuidString: arguments[1]) else { fail("not an entry id: \(arguments[1])", code: 64) }
+    do throws(UndoError) {
+        try PlanRunner(history: openHistory()).undo(id)
+        print("Undone.")
+    } catch {
+        let reason = switch error {
+        case .notFound: "no such history entry"
+        case .notApplied: "already undone"
+        case .fileMissing: "the file is no longer where Linden put it"
+        case .fileChanged: "the file was changed since, so Linden won't move it back"
+        case .originalOccupied: "something else now has the original name"
+        case .originalFolderMissing: "the original folder no longer exists"
+        case .io(let detail): detail
+        }
+        fail("cannot undo: \(reason)")
+    }
+
+case ("check-name", 3):
+    do {
+        let destination = try PathConfinement.destination(root: expand(arguments[1]), folderName: arguments[2])
         print("ok: \(destination.path)")
     } catch {
         print("refused: \(error)")
         exit(1)
     }
+
 default:
     usage()
 }

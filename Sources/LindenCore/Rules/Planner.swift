@@ -15,6 +15,21 @@ public struct PlannedStep: Hashable, Sendable {
     public let ruleID: UUID
     public let ruleName: String
     public let operation: Operation
+    /// The source as it was when planned; the runner refuses if it changed.
+    public let sourceSnapshot: FileSnapshot?
+    /// For moves: the folder the destination must stay inside (the watched
+    /// folder, or the folder the user picked). Nothing below it may be a link.
+    public let boundary: URL?
+
+    public init(source: URL, ruleID: UUID, ruleName: String, operation: Operation,
+                sourceSnapshot: FileSnapshot?, boundary: URL?) {
+        self.source = source
+        self.ruleID = ruleID
+        self.ruleName = ruleName
+        self.operation = operation
+        self.sourceSnapshot = sourceSnapshot
+        self.boundary = boundary
+    }
 }
 
 public enum SkipReason: Error, Hashable, Sendable {
@@ -32,8 +47,13 @@ public struct Skip: Hashable, Sendable {
 }
 
 public struct Plan: Hashable, Sendable {
-    public var steps: [PlannedStep] = []
-    public var skipped: [Skip] = []
+    public var steps: [PlannedStep]
+    public var skipped: [Skip]
+
+    public init(steps: [PlannedStep] = [], skipped: [Skip] = []) {
+        self.steps = steps
+        self.skipped = skipped
+    }
 }
 
 /// Decides what would happen to each file. Never touches the file system,
@@ -70,8 +90,9 @@ public struct Planner: Sendable {
                 continue
             }
             switch operation(for: rule.action, file: file, root: root, claimed: &claimed) {
-            case .success(let operation):
-                plan.steps.append(PlannedStep(source: file.url, ruleID: rule.id, ruleName: rule.name, operation: operation))
+            case .success(let (operation, boundary)):
+                plan.steps.append(PlannedStep(source: file.url, ruleID: rule.id, ruleName: rule.name, operation: operation,
+                                              sourceSnapshot: file.snapshot, boundary: boundary))
             case .failure(let reason):
                 plan.skipped.append(Skip(url: file.url, reason: reason))
             }
@@ -88,14 +109,15 @@ public struct Planner: Sendable {
     }
 
     private func operation(for action: Action, file: FileInfo, root: URL,
-                           claimed: inout Set<String>) -> Result<Operation, SkipReason> {
+                           claimed: inout Set<String>) -> Result<(Operation, URL?), SkipReason> {
         let folder: URL
+        let base: URL
         switch action {
         case .trash:
-            return .success(.trash)
+            return .success((.trash, nil))
         case .moveToSubfolder(let template):
+            base = root.standardizedFileURL
             do {
-                let base = root.standardizedFileURL
                 folder = try appending(PathTemplate.expand(template, for: file, calendar: calendar), to: base)
                 guard PathConfinement.isInside(folder, root: base) else {
                     return .failure(.invalidDestination("leaves the watched folder"))
@@ -108,9 +130,10 @@ public struct Planner: Sendable {
             guard expanded.hasPrefix("/") else {
                 return .failure(.invalidDestination("\"\(path)\" is not a full path"))
             }
+            base = URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
             do {
                 let segments = try template.map { try PathTemplate.expand($0, for: file, calendar: calendar) } ?? []
-                folder = appending(segments, to: URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL)
+                folder = appending(segments, to: base)
             } catch {
                 return .failure(.invalidDestination(String(describing: error)))
             }
@@ -123,7 +146,7 @@ public struct Planner: Sendable {
             return .failure(.invalidDestination("too many files named \(file.name)"))
         }
         claimed.insert(target.path)
-        return .success(.move(to: target))
+        return .success((.move(to: target), base))
     }
 
     private func appending(_ segments: [String], to base: URL) -> URL {

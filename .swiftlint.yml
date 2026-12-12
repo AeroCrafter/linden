@@ -14,6 +14,7 @@ identifier_name:
   excluded:
     - id
     - to   # argument labels such as move(to:) read naturally
+    - io   # error case for input/output failures
 line_length:
   warning: 140
   error: 200
