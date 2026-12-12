@@ -1,0 +1,161 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+
+public enum Operation: Hashable, Sendable {
+    /// Move the file to exactly this URL (folder plus final, conflict-free name).
+    case move(to: URL)
+    case trash
+}
+
+public struct PlannedStep: Hashable, Sendable {
+    public let source: URL
+    public let ruleID: UUID
+    public let ruleName: String
+    public let operation: Operation
+}
+
+public enum SkipReason: Error, Hashable, Sendable {
+    case busy
+    case symbolicLink
+    case notARegularFile
+    case noMatchingRule
+    case alreadyInPlace
+    case invalidDestination(String)
+}
+
+public struct Skip: Hashable, Sendable {
+    public let url: URL
+    public let reason: SkipReason
+}
+
+public struct Plan: Hashable, Sendable {
+    public var steps: [PlannedStep] = []
+    public var skipped: [Skip] = []
+}
+
+/// Decides what would happen to each file. Never touches the file system,
+/// except through `itemExists`, which tests replace. Dry Run, Run Now, and
+/// the folder watcher will all go through this one planner, so the preview
+/// always matches what runs.
+public struct Planner: Sendable {
+    public var now: Date
+    public var calendar: Calendar
+    public var itemExists: @Sendable (URL) -> Bool
+
+    /// Gives up numbering clashes after this many tries.
+    static let maxConflictSuffix = 999
+
+    public init(now: Date = Date(), calendar: Calendar = .current,
+                itemExists: @escaping @Sendable (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) {
+        self.now = now
+        self.calendar = calendar
+        self.itemExists = itemExists
+    }
+
+    public func plan(root: URL, files: [FileInfo], rules: [Rule]) -> Plan {
+        var plan = Plan()
+        var claimed = Set<String>()   // destinations already used by earlier steps
+        let enabled = rules.filter(\.isEnabled)
+
+        for file in files where !file.isHidden {
+            if let reason = unsafeReason(file) {
+                plan.skipped.append(Skip(url: file.url, reason: reason))
+                continue
+            }
+            guard let rule = enabled.first(where: { $0.matches(file, now: now) }) else {
+                plan.skipped.append(Skip(url: file.url, reason: .noMatchingRule))
+                continue
+            }
+            switch operation(for: rule.action, file: file, root: root, claimed: &claimed) {
+            case .success(let operation):
+                plan.steps.append(PlannedStep(source: file.url, ruleID: rule.id, ruleName: rule.name, operation: operation))
+            case .failure(let reason):
+                plan.skipped.append(Skip(url: file.url, reason: reason))
+            }
+        }
+        return plan
+    }
+
+    private func unsafeReason(_ file: FileInfo) -> SkipReason? {
+        switch file.type {
+        case .symbolicLink: return .symbolicLink
+        case .directory, .other: return .notARegularFile
+        case .regularFile: return file.isBusy ? .busy : nil
+        }
+    }
+
+    private func operation(for action: Action, file: FileInfo, root: URL,
+                           claimed: inout Set<String>) -> Result<Operation, SkipReason> {
+        let folder: URL
+        switch action {
+        case .trash:
+            return .success(.trash)
+        case .moveToSubfolder(let template):
+            do {
+                let base = root.standardizedFileURL
+                folder = try appending(PathTemplate.expand(template, for: file, calendar: calendar), to: base)
+                guard PathConfinement.isInside(folder, root: base) else {
+                    return .failure(.invalidDestination("leaves the watched folder"))
+                }
+            } catch {
+                return .failure(.invalidDestination(String(describing: error)))
+            }
+        case .moveToFolder(let path, let template):
+            let expanded = (path as NSString).expandingTildeInPath
+            guard expanded.hasPrefix("/") else {
+                return .failure(.invalidDestination("\"\(path)\" is not a full path"))
+            }
+            do {
+                let segments = try template.map { try PathTemplate.expand($0, for: file, calendar: calendar) } ?? []
+                folder = appending(segments, to: URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL)
+            } catch {
+                return .failure(.invalidDestination(String(describing: error)))
+            }
+        }
+
+        if file.url.deletingLastPathComponent().standardizedFileURL.path == folder.path {
+            return .failure(.alreadyInPlace)
+        }
+        guard let target = freeName(for: file, in: folder, claimed: claimed) else {
+            return .failure(.invalidDestination("too many files named \(file.name)"))
+        }
+        claimed.insert(target.path)
+        return .success(.move(to: target))
+    }
+
+    private func appending(_ segments: [String], to base: URL) -> URL {
+        segments.reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
+    }
+
+    /// "a.pdf", then "a 2.pdf", "a 3.pdf", … like Finder. Never overwrites.
+    private func freeName(for file: FileInfo, in folder: URL, claimed: Set<String>) -> URL? {
+        let ext = (file.name as NSString).pathExtension
+        for number in 1...Self.maxConflictSuffix {
+            let name = number == 1 ? file.name
+                : ext.isEmpty ? "\(file.baseName) \(number)" : "\(file.baseName) \(number).\(ext)"
+            let candidate = folder.appendingPathComponent(name, isDirectory: false)
+            if !claimed.contains(candidate.path) && !itemExists(candidate) { return candidate }
+        }
+        return nil
+    }
+}
+
+/// Plans a real folder: scans its top level and runs the planner.
+/// Changes nothing on disk.
+public enum DryRun {
+    public static func plan(root: URL, rules: [Rule], now: Date = Date(), calendar: Calendar = .current) throws -> Plan {
+        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolvedRoot.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw PathConfinementError.rootUnavailable
+        }
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: resolvedRoot, includingPropertiesForKeys: nil, options: [])
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        let files = try entries.map(FileInfo.read)
+        return Planner(now: now, calendar: calendar).plan(root: resolvedRoot, files: files, rules: rules)
+    }
+}

@@ -25,7 +25,7 @@ Requires macOS 26 or later and Xcode 26 (Swift 6.2+).
 swift build
 swift test
 swift run LindenApp
-swift run linden check-name ~/Downloads "Tax 2026"
+swift run linden dry-run ~/Downloads docs/examples/downloads.rules.json   # preview only, changes nothing
 ```
 
 ## Contributing

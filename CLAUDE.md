@@ -21,3 +21,8 @@ and private, a full windowed app, test-driven, secure by default.
   `docs/OBJECTIVES.md` (strip Pro gating, keep GPL notices, record it in
   `docs/THIRD_PARTY.md`).
 - Ask before committing, pushing, or adding dependencies or entitlements.
+
+## Commits
+
+- Commits are authored and pushed as the maintainer only. Never add
+  `Co-Authored-By` or any AI attribution line to commits or PR descriptions.

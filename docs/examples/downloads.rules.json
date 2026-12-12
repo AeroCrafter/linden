@@ -1,0 +1,33 @@
+[
+  {
+    "name": "Invoices",
+    "conditions": [
+      { "kindIs": { "kind": "pdf" } },
+      { "nameContains": { "text": "invoice" } }
+    ],
+    "action": { "moveToSubfolder": { "template": "Invoices/{year}" } }
+  },
+  {
+    "name": "Screenshots",
+    "conditions": [ { "nameStartsWith": { "text": "Screenshot" } } ],
+    "action": { "moveToSubfolder": { "template": "Screenshots/{year}-{month}" } }
+  },
+  {
+    "name": "Old installers",
+    "conditions": [
+      { "kindIs": { "kind": "diskImage" } },
+      { "modifiedBefore": { "daysAgo": 30 } }
+    ],
+    "action": { "trash": {} }
+  },
+  {
+    "name": "Everything else by kind",
+    "match": "any",
+    "conditions": [
+      { "kindIs": { "kind": "image" } },
+      { "kindIs": { "kind": "document" } },
+      { "kindIs": { "kind": "archive" } }
+    ],
+    "action": { "moveToSubfolder": { "template": "{kind}" } }
+  }
+]
