@@ -74,6 +74,7 @@ final class FSEventsWatcher: @unchecked Sendable {   // confined to `queue`
 public final class AutomationService: @unchecked Sendable {
     private let queue = DispatchQueue(label: "linden.automation")
     private let automation: FolderAutomation
+    private let runner: PlanRunner
     private let tickInterval: TimeInterval
     private let onReport: @Sendable (RunReport) -> Void
     private var watcher: FSEventsWatcher?
@@ -83,6 +84,7 @@ public final class AutomationService: @unchecked Sendable {
 
     public init(runner: PlanRunner, settleDelay: TimeInterval = 2,
                 onReport: @escaping @Sendable (RunReport) -> Void = { _ in }) {
+        self.runner = runner
         automation = FolderAutomation(runner: runner, settleDelay: settleDelay)
         tickInterval = max(0.1, settleDelay / 2)
         self.onReport = onReport
@@ -111,6 +113,14 @@ public final class AutomationService: @unchecked Sendable {
             isRunning = false
             watcher?.stop()
             watcher = nil
+        }
+    }
+
+    /// Runs `work` on the automation queue, so manual runs and Undo never
+    /// touch files at the same time as the watcher.
+    public func perform<T: Sendable>(_ work: @escaping @Sendable (PlanRunner) -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in continuation.resume(returning: work(runner)) }
         }
     }
 

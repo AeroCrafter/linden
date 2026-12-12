@@ -1,0 +1,210 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import LindenCore
+import SwiftUI
+
+struct FolderDetailView: View {
+    let model: LindenModel
+    let folder: WatchedFolder
+
+    @State private var editing: RuleDraft?
+    @State private var preview: Plan?
+    @State private var pendingRun: Plan?
+    @State private var running = false
+    @State private var lastRun: RunReport?
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Folder") {
+                    Text((folder.url.path as NSString).abbreviatingWithTildeInPath)
+                        .textSelection(.enabled)
+                }
+                Toggle("Organize new files automatically",
+                       isOn: Binding(get: { folder.isEnabled }, set: { model.setEnabled($0, for: folder.id) }))
+            }
+
+            Section {
+                if folder.rules.isEmpty {
+                    Text("No rules yet. Add one to tell Linden where files go.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(Array(folder.rules.enumerated()), id: \.element.id) { index, rule in
+                    RuleRow(rule: rule, canMoveUp: index > 0, canMoveDown: index < folder.rules.count - 1,
+                            onEdit: { editing = RuleDraft(rule) },
+                            onMoveUp: { model.moveRule(in: folder.id, from: index, to: index - 1) },
+                            onMoveDown: { model.moveRule(in: folder.id, from: index, to: index + 1) },
+                            onDelete: { model.deleteRule(rule.id, in: folder.id) })
+                }
+            } header: {
+                HStack {
+                    Text("Rules")
+                    Text("The first matching rule wins").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Add Rule…") { editing = RuleDraft() }
+                }
+            }
+
+            Section("Preview") {
+                if let preview {
+                    PlanList(plan: preview)
+                } else {
+                    Text("Preview shows what the rules would do to the files here right now. Nothing is changed.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let lastRun {
+                Section("Last run") {
+                    Text("\(lastRun.applied.count) done, \(lastRun.failures.count) failed. Each change can be undone in Activity.")
+                    ForEach(lastRun.failures, id: \.self) { failure in
+                        Label("\(failure.source.lastPathComponent): \(failure.reason.explanation)",
+                              systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(folder.url.lastPathComponent)
+        .toolbar {
+            ToolbarItemGroup {
+                Button("Preview", systemImage: "eye") { preview = plan() }
+                    .help("Show what the rules would do, without changing anything")
+                Button("Run Now", systemImage: "play.fill") { pendingRun = plan() }
+                    .disabled(running || folder.rules.isEmpty)
+                    .help("Apply the rules to the files here now")
+            }
+        }
+        .sheet(item: $editing) { draft in
+            RuleEditorView(draft: draft,
+                           onSave: { rule in
+                               model.saveRule(rule, in: folder.id)
+                               editing = nil
+                           },
+                           onCancel: { editing = nil })
+        }
+        .confirmationDialog(runQuestion, isPresented: Binding(get: { pendingRun != nil }, set: { if !$0 { pendingRun = nil } })) {
+            Button("Run Now") { runNow() }
+            Button("Cancel", role: .cancel) { pendingRun = nil }
+        } message: {
+            Text("Every change is recorded and can be undone from Activity.")
+        }
+    }
+
+    private var runQuestion: String {
+        let count = pendingRun?.steps.count ?? 0
+        return count == 1 ? "Organize 1 file now?" : "Organize \(count) files now?"
+    }
+
+    private func plan() -> Plan? {
+        do {
+            return try model.preview(folder.id)
+        } catch {
+            model.lastError = "Couldn't read \(folder.url.lastPathComponent): \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private func runNow() {
+        pendingRun = nil
+        running = true
+        Task {
+            lastRun = await model.runNow(folder.id)
+            preview = nil
+            running = false
+        }
+    }
+}
+
+struct RuleRow: View {
+    let rule: Rule
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let onEdit: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(rule.name).fontWeight(.medium)
+                Text(summary).font(.caption).foregroundStyle(.secondary)
+            }
+            .opacity(rule.isEnabled ? 1 : 0.5)
+            Spacer()
+            if !rule.isEnabled { Text("Off").font(.caption).foregroundStyle(.secondary) }
+            Button("Move Up", systemImage: "chevron.up", action: onMoveUp).disabled(!canMoveUp)
+            Button("Move Down", systemImage: "chevron.down", action: onMoveDown).disabled(!canMoveDown)
+            Button("Edit…", action: onEdit)
+            Button("Delete", systemImage: "trash", role: .destructive, action: onDelete)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: onEdit)
+    }
+
+    private var summary: String {
+        let joiner = rule.match == .all ? " and " : " or "
+        let conditions = rule.conditions.map(describe).joined(separator: joiner)
+        let action = switch rule.action {
+        case .moveToSubfolder(let template): "move to \(template)"
+        case .moveToFolder(let path, let template): "move to \(template.map { "\(path)/\($0)" } ?? path)"
+        case .trash: "move to the Trash"
+        }
+        return "If \(conditions), \(action)"
+    }
+
+    private func describe(_ condition: Condition) -> String {
+        switch condition {
+        case .nameContains(let text): "name contains “\(text)”"
+        case .nameStartsWith(let text): "name starts with “\(text)”"
+        case .nameEndsWith(let text): "name ends with “\(text)”"
+        case .extensionIs(let list): "extension is \(list.joined(separator: "/"))"
+        case .kindIs(let kind): "kind is \(kind.folderName)"
+        case .sizeAtLeast(let bytes): "size ≥ \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
+        case .sizeAtMost(let bytes): "size ≤ \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
+        case .modifiedBefore(let days): "modified over \(days) days ago"
+        case .modifiedWithin(let days): "modified in the last \(days) days"
+        }
+    }
+}
+
+struct PlanList: View {
+    let plan: Plan
+
+    var body: some View {
+        let unmatched = plan.skipped.filter { $0.reason == .noMatchingRule }.count
+        if plan.steps.isEmpty && plan.skipped.count == unmatched {
+            Text(unmatched == 0 ? "The folder is empty." : "No files match any rule (\(unmatched) checked).")
+                .foregroundStyle(.secondary)
+        }
+        ForEach(plan.steps, id: \.self) { step in
+            HStack {
+                Text(step.source.lastPathComponent)
+                Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                switch step.operation {
+                case .move(let target):
+                    Text((target.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
+                        .foregroundStyle(.secondary)
+                case .trash:
+                    Text("Trash").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(step.ruleName).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        ForEach(plan.skipped.filter { $0.reason != .noMatchingRule }, id: \.self) { skip in
+            Label("\(skip.url.lastPathComponent): \(skip.reason.explanation)", systemImage: "forward.fill")
+                .foregroundStyle(.secondary)
+        }
+        if unmatched > 0 && !plan.steps.isEmpty {
+            Text("\(unmatched) other files don't match any rule and stay where they are.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}

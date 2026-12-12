@@ -14,7 +14,7 @@ import LindenCore
 //   linden check-name <root> <folder-name>       check a folder name against the safety rules
 //
 // History lives in ~/Library/Application Support/Linden/history.sqlite,
-// or in $LINDEN_HISTORY if set.
+// or in $LINDEN_DATA_DIR if set (shared with the app).
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 
@@ -44,8 +44,7 @@ func expand(_ path: String) -> URL {
 
 func openHistory() -> HistoryStore {
     do {
-        let url = try ProcessInfo.processInfo.environment["LINDEN_HISTORY"].map(expand) ?? HistoryStore.defaultURL()
-        return try HistoryStore(url: url)
+        return try HistoryStore(url: LindenModel.dataDirectory().appendingPathComponent("history.sqlite"))
     } catch {
         fail("cannot open history: \(error)")
     }
@@ -61,17 +60,6 @@ func makePlan(folder: String, rulesPath: String) -> (URL, Plan) {
     }
 }
 
-func describe(_ reason: SkipReason) -> String {
-    switch reason {
-    case .busy: "still being written"
-    case .symbolicLink: "symbolic link"
-    case .notARegularFile: "not a regular file"
-    case .noMatchingRule: "no matching rule"
-    case .alreadyInPlace: "already in place"
-    case .invalidDestination(let detail): "invalid destination: \(detail)"
-    }
-}
-
 func printPlan(_ plan: Plan) {
     for step in plan.steps {
         switch step.operation {
@@ -82,7 +70,7 @@ func printPlan(_ plan: Plan) {
         }
     }
     for skip in plan.skipped where skip.reason != .noMatchingRule {
-        print("  skip   \(skip.url.lastPathComponent)  (\(describe(skip.reason)))")
+        print("  skip   \(skip.url.lastPathComponent)  (\(skip.reason.explanation))")
     }
     let unmatched = plan.skipped.filter { $0.reason == .noMatchingRule }.count
     print("\n\(plan.steps.count) planned, \(plan.skipped.count - unmatched) skipped, \(unmatched) not matched by any rule")
@@ -112,7 +100,7 @@ case ("run", 3), ("run", 4):
         print("  \(verb) \((entry.originalPath as NSString).lastPathComponent)  →  \(entry.resultPath)")
     }
     for failure in report.failures {
-        print("  failed \(failure.source.lastPathComponent)  (\(failure.reason))")
+        print("  failed \(failure.source.lastPathComponent)  (\(failure.reason.explanation))")
     }
     print("\n\(report.applied.count) done, \(report.failures.count) failed. Undo any change with `linden undo <id>`; see `linden history`.")
     if !report.failures.isEmpty { exit(1) }
@@ -135,7 +123,7 @@ case ("watch", 3), ("watch", 4):
             print("\(timestamp.string(from: entry.date))  \(verb) \(name)  →  \(entry.resultPath)")
         }
         for failure in report.failures {
-            print("failed \(failure.source.lastPathComponent)  (\(failure.reason))")
+            print("failed \(failure.source.lastPathComponent)  (\(failure.reason.explanation))")
         }
     }
     service.setFolders([WatchedFolder(url: root, rules: rules)])
@@ -172,16 +160,7 @@ case ("undo", 2):
         try PlanRunner(history: openHistory()).undo(id)
         print("Undone.")
     } catch {
-        let reason = switch error {
-        case .notFound: "no such history entry"
-        case .notApplied: "already undone"
-        case .fileMissing: "the file is no longer where Linden put it"
-        case .fileChanged: "the file was changed since, so Linden won't move it back"
-        case .originalOccupied: "something else now has the original name"
-        case .originalFolderMissing: "the original folder no longer exists"
-        case .io(let detail): detail
-        }
-        fail("cannot undo: \(reason)")
+        fail("cannot undo: \(error.explanation)")
     }
 
 case ("check-name", 3):

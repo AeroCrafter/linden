@@ -1,0 +1,121 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import Testing
+@testable import LindenCore
+
+@MainActor
+@Suite("LindenModel: what the app window does")
+struct LindenModelTests {
+    let fixture: ExecutionFixture
+    let configURL: URL
+
+    init() throws {
+        fixture = try ExecutionFixture()
+        configURL = fixture.tmp.url.appendingPathComponent("config.json")
+    }
+
+    func makeModel() -> LindenModel {
+        LindenModel(config: ConfigStore(url: configURL), history: fixture.store,
+                    service: AutomationService(runner: fixture.runner))
+    }
+
+    func reloadedFolders() throws -> [WatchedFolder] { try ConfigStore(url: configURL).load() }
+
+    @Test("Adding a folder saves it; adding it twice or adding a file is refused")
+    func addFolder() throws {
+        let model = makeModel()
+        #expect(model.addFolder(fixture.root))
+        #expect(!model.addFolder(fixture.root))
+        #expect(!model.addFolder(try fixture.write("file.txt", in: fixture.outside)))
+        #expect(model.folders.count == 1)
+        #expect(try reloadedFolders().map(\.url.path) == [fixture.root.path])
+        #expect(model.lastError != nil)
+    }
+
+    @Test("Saved folders are loaded on start")
+    func loadsSaved() throws {
+        try ConfigStore(url: configURL).save([WatchedFolder(url: fixture.root, rules: fixture.rules)])
+        #expect(makeModel().folders.first?.rules == fixture.rules)
+    }
+
+    @Test("A damaged config is reported and never overwritten")
+    func damagedConfigIsProtected() throws {
+        try Data("{ broken".utf8).write(to: configURL)
+        let model = makeModel()
+        #expect(model.configError != nil)
+        #expect(!model.addFolder(fixture.root))
+        #expect(try String(contentsOf: configURL, encoding: .utf8) == "{ broken")
+    }
+
+    @Test("Rules can be added, edited, reordered, and deleted, and every change is saved")
+    func editRules() throws {
+        let model = makeModel()
+        model.addFolder(fixture.root)
+        let folderID = try #require(model.folders.first?.id)
+        let first = fixture.rules[0]
+        let second = fixture.rules[1]
+
+        model.saveRule(first, in: folderID)
+        model.saveRule(second, in: folderID)
+        #expect(try reloadedFolders()[0].rules.map(\.id) == [first.id, second.id])
+
+        var renamed = first
+        renamed.name = "Renamed"
+        model.saveRule(renamed, in: folderID)
+        #expect(try reloadedFolders()[0].rules.map(\.name) == ["Renamed", second.name])
+
+        model.moveRule(in: folderID, from: 1, to: 0)
+        #expect(try reloadedFolders()[0].rules.map(\.id) == [second.id, first.id])
+
+        model.deleteRule(second.id, in: folderID)
+        #expect(try reloadedFolders()[0].rules.map(\.id) == [first.id])
+    }
+
+    @Test("Folders can be paused and removed")
+    func pauseAndRemove() throws {
+        let model = makeModel()
+        model.addFolder(fixture.root)
+        let folderID = try #require(model.folders.first?.id)
+        model.setEnabled(false, for: folderID)
+        #expect(try reloadedFolders()[0].isEnabled == false)
+        model.removeFolder(folderID)
+        #expect(try reloadedFolders().isEmpty)
+    }
+
+    @Test("Preview shows the plan without changing anything")
+    func preview() throws {
+        let model = makeModel()
+        model.addFolder(fixture.root)
+        let folderID = try #require(model.folders.first?.id)
+        fixture.rules.forEach { model.saveRule($0, in: folderID) }
+        try fixture.write("a.pdf")
+
+        let plan = try model.preview(folderID)
+        #expect(plan.steps.count == 1)
+        #expect(fixture.exists(fixture.root.appendingPathComponent("a.pdf")))
+    }
+
+    @Test("Run Now applies the plan and shows it in Activity; Undo reverses it")
+    func runNowAndUndo() async throws {
+        let model = makeModel()
+        model.addFolder(fixture.root)
+        let folderID = try #require(model.folders.first?.id)
+        fixture.rules.forEach { model.saveRule($0, in: folderID) }
+        let file = try fixture.write("a.pdf")
+
+        let report = try #require(await model.runNow(folderID))
+        #expect(report.applied.count == 1)
+        #expect(!fixture.exists(file))
+        let entry = try #require(model.activity.first)
+        #expect(entry.status == .applied)
+
+        #expect(await model.undo(entry.id) == nil)
+        #expect(fixture.exists(file))
+        #expect(model.activity.first?.status == .undone)
+
+        #expect(await model.undo(entry.id) == .notApplied)
+    }
+}

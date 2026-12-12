@@ -26,6 +26,14 @@ swift run LindenApp
 scripts/check.sh   # everything CI runs: strict build, tests, pinned SwiftLint
 ```
 
+Settings and history live in `~/Library/Application Support/Linden`. Set
+`LINDEN_DATA_DIR=/some/folder` to use another folder while developing or
+trying things out; the app and the `linden` tool both honour it.
+
+`LINDEN_SNAPSHOT=/path/to/window.png swift run LindenApp` draws the main
+window into that PNG and quits, which is handy for checking layouts without
+screen-recording access. (Translucent sidebar materials may render blank.)
+
 Try the command-line tool:
 
 ```sh
