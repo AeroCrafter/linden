@@ -15,14 +15,18 @@ public struct FileSample: Sendable, Equatable {
     public let excerpt: String?
     /// Other files in the same series (see `SeriesGrouper`), decided together.
     public let relatedNames: [String]
+    /// The site it was downloaded from (validated domain), if recorded.
+    public let source: String?
 
-    public init(name: String, kind: FileKind, size: Int64, created: Date, excerpt: String?, relatedNames: [String] = []) {
+    public init(name: String, kind: FileKind, size: Int64, created: Date, excerpt: String?,
+                relatedNames: [String] = [], source: String? = nil) {
         self.name = name
         self.kind = kind
         self.size = size
         self.created = created
         self.excerpt = excerpt
         self.relatedNames = relatedNames
+        self.source = source
     }
 }
 
@@ -32,10 +36,13 @@ public struct FileSample: Sendable, Equatable {
 public struct FolderProfile: Sendable, Equatable {
     public let name: String
     public let sampleNames: [String]
+    /// How many files inside came from each download site.
+    public let sites: [String: Int]
 
-    public init(name: String, sampleNames: [String]) {
+    public init(name: String, sampleNames: [String], sites: [String: Int] = [:]) {
         self.name = name
         self.sampleNames = sampleNames
+        self.sites = sites
     }
 }
 
@@ -115,6 +122,10 @@ public struct SuggestionProblem: Sendable, Hashable {
 public struct SuggestionResult: Sendable, Equatable {
     public var suggestions: [Suggestion] = []
     public var problems: [SuggestionProblem] = []
+    /// How many groups of files the model was asked about (not remembered).
+    public var asked = 0
+    /// Whether files were left for a later run because of the limit.
+    public var hasMore = false
 }
 
 /// Asks the model about files no rule matches, then treats every answer as
@@ -123,110 +134,154 @@ public struct SuggestionResult: Sendable, Equatable {
 /// destination name that never overwrites. Moves nothing by itself.
 public struct SuggestionEngine: Sendable {
     public let suggester: any FolderSuggester
-    /// Most files asked about per run; the on-device model takes a second or
-    /// two each.
+    /// Most groups of files the model is asked about per run (remembered
+    /// answers don't count); the on-device model takes a second or two each.
     public let limit: Int
+    /// Remembered answers and dismissals; nil asks the model every time.
+    public let index: SuggestionIndex?
 
-    public init(suggester: any FolderSuggester, limit: Int = 25) {
+    public init(suggester: any FolderSuggester, limit: Int = 25, index: SuggestionIndex? = nil) {
         self.suggester = suggester
         self.limit = limit
+        self.index = index
     }
 
-    public func suggest(root: URL, rules: [Rule], now: Date = Date()) async throws -> SuggestionResult {
+    /// Newest files first. `progress` gets the results so far after each
+    /// answer from the model. Stops between answers when the task is cancelled.
+    public func suggest(root: URL, rules: [Rule], now: Date = Date(),
+                        progress: (@Sendable (SuggestionResult) async -> Void)? = nil) async throws -> SuggestionResult {
         let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
         let unmatched = try Self.unmatchedFiles(root: resolvedRoot, rules: rules, now: now)
-        var folders = RunFolders(profiles: try Self.existingFolders(in: resolvedRoot))
+        let onDisk = try Self.existingFolders(in: resolvedRoot)
+        let remembered = ((try? index?.newFolders(in: resolvedRoot)) ?? []).filter { new in !onDisk.contains { $0.name == new.name } }
+        var folders = RunFolders(profiles: onDisk + remembered, proposedNew: Set(remembered.map(\.name)))
 
         var result = SuggestionResult()
         var claimed = Set<String>()
-        for group in SeriesGrouper.group(unmatched).prefix(limit) {
-            let excerpts = group.map { ContentExtractor.excerpt(of: $0.url) }
-            let lead = excerpts.firstIndex { $0 != nil } ?? 0
-            let sample = FileSample(name: group[lead].name, kind: FileKind(for: group[lead]), size: group[lead].size,
-                                    created: group[lead].created, excerpt: excerpts[lead],
-                                    relatedNames: group.enumerated().filter { $0.offset != lead }.map(\.element.name))
-            do {
-                let decision = folders.adjust(try await decide(sample, profiles: folders.profiles))
-                let folder = try PathConfinement.destination(root: resolvedRoot, folderName: decision.folderName)
-                for info in group {
-                    guard let snapshot = info.snapshot,
-                          let destination = Planner.freeName(info.name, in: folder, claimed: claimed,
-                                                             itemExists: { FileManager.default.fileExists(atPath: $0.path) })
-                    else { throw SuggestionEngineError.noFreeName }
-                    claimed.insert(destination.path)
-                    result.suggestions.append(Suggestion(
-                        id: UUID(), source: info.url, snapshot: snapshot, folderName: decision.folderName,
-                        isNewFolder: decision.isNew, destination: destination,
-                        confidence: decision.confidence, reason: decision.reason))
+        for group in Self.newestFirst(SeriesGrouper.group(unmatched)) {
+            let members = undismissed(group)
+            guard !members.isEmpty else { continue }
+            var decision = cachedDecision(for: members)
+            let needsModel = decision == nil
+            if needsModel {
+                guard result.asked < limit else {
+                    result.hasMore = true
+                    continue
                 }
-                folders.remember(decision, files: group.map(\.name))
-            } catch let error as ModelError {
-                for info in group {
-                    let message = "The model couldn't suggest a folder: \(error.underlying)"
-                    result.problems.append(SuggestionProblem(url: info.url, message: message))
-                }
-            } catch {
-                for info in group {
-                    result.problems.append(SuggestionProblem(url: info.url, message: "Ignored an unusable suggestion: \(error)"))
-                }
+                try Task.checkCancellation()
+                result.asked += 1
             }
+            do {
+                if needsModel {
+                    decision = try await decide(sample(for: members), profiles: folders.profiles)
+                }
+                guard let decided = decision else { continue }
+                let adjusted = folders.adjust(decided)
+                try add(adjusted, for: members, root: resolvedRoot, claimed: &claimed, to: &result)
+                remember(adjusted, for: members)
+                folders.remember(adjusted, files: members.map(\.name))
+            } catch let error as ModelError {
+                let message = "The model couldn't suggest a folder: \(error.underlying)"
+                result.problems += members.map { SuggestionProblem(url: $0.url, message: message) }
+            } catch {
+                result.problems += members.map { SuggestionProblem(url: $0.url, message: "Ignored an unusable suggestion: \(error)") }
+            }
+            if needsModel, let progress { await progress(result) }
+        }
+        if !Task.isCancelled {
+            try? index?.prune(in: resolvedRoot, keeping: Set(unmatched.map(\.url.path)))
         }
         return result
     }
 
-    private struct ModelError: Error { let underlying: any Error }
-
-    /// Files no rule matched that are safe to suggest for: regular, finished, verifiable.
-    private static func unmatchedFiles(root: URL, rules: [Rule], now: Date) throws -> [FileInfo] {
-        try DryRun.plan(root: root, rules: rules, now: now).skipped
-            .filter { $0.reason == .noMatchingRule }
-            .compactMap { skip -> FileInfo? in
-                guard let info = try? FileInfo.read(skip.url), info.type == .regularFile, !info.isBusy, info.snapshot != nil
-                else { return nil }
-                return info
-            }
-    }
-
-    /// Folders on disk, plus new folders suggested earlier in this run, so
-    /// similar files are offered the same new folder.
-    private struct RunFolders {
-        var profiles: [FolderProfile]
-        var proposedNew = Set<String>()
-
-        /// A folder proposed earlier in this run is still new, so at most medium.
-        func adjust(_ decision: Decision) -> Decision {
-            guard proposedNew.contains(decision.folderName) else { return decision }
-            return Decision(folderName: decision.folderName, isNew: true,
-                            confidence: min(decision.confidence, .medium), reason: decision.reason)
-        }
-
-        mutating func remember(_ decision: Decision, files names: [String]) {
-            guard decision.isNew else { return }
-            if let index = profiles.firstIndex(where: { $0.name == decision.folderName }) {
-                profiles[index] = FolderProfile(name: decision.folderName,
-                                                sampleNames: Array((profiles[index].sampleNames + names).prefix(6)))
-            } else {
-                profiles.append(FolderProfile(name: decision.folderName, sampleNames: Array(names.prefix(6))))
-                proposedNew.insert(decision.folderName)
-            }
+    private func undismissed(_ group: [FileInfo]) -> [FileInfo] {
+        group.filter { info in
+            guard let index, let snapshot = info.snapshot else { return true }
+            return !((try? index.isDismissed(info.url, snapshot: snapshot)) ?? false)
         }
     }
 
-    private struct Decision {
+    private static func newestFirst(_ groups: [[FileInfo]]) -> [[FileInfo]] {
+        groups.enumerated().sorted { first, second in
+            let newest = (first.element.map(\.modified).max() ?? .distantPast, second.element.map(\.modified).max() ?? .distantPast)
+            return newest.0 != newest.1 ? newest.0 > newest.1 : first.offset < second.offset
+        }.map(\.element)
+    }
+
+    private func sample(for group: [FileInfo]) -> FileSample {
+        let excerpts = group.map { ContentExtractor.excerpt(of: $0.url) }
+        let lead = excerpts.firstIndex { $0 != nil } ?? 0
+        return FileSample(name: group[lead].name, kind: FileKind(for: group[lead]), size: group[lead].size,
+                          created: group[lead].created, excerpt: excerpts[lead],
+                          relatedNames: group.enumerated().filter { $0.offset != lead }.map(\.element.name),
+                          source: group.lazy.compactMap { DownloadSource.site(of: $0.url) }.first)
+    }
+
+    /// The remembered answer, if every file in the group has the same one.
+    private func cachedDecision(for group: [FileInfo]) -> Decision? {
+        guard let index else { return nil }
+        let answers = group.map { info in info.snapshot.flatMap { try? index.answer(for: info.url, snapshot: $0) } }
+        guard let first = answers.first ?? nil, answers.allSatisfy({ $0 == first }),
+              let name = try? FolderName.validate(first.folderName) else { return nil }
+        return Decision(folderName: name, isNew: first.isNewFolder, confidence: first.confidence, reason: first.reason, fresh: false)
+    }
+
+    private func remember(_ decision: Decision, for group: [FileInfo]) {
+        guard let index, decision.fresh else { return }
+        let answer = CachedAnswer(folderName: decision.folderName, isNewFolder: decision.isNew,
+                                  confidence: decision.confidence, reason: decision.reason)
+        for info in group {
+            guard let snapshot = info.snapshot else { continue }
+            try? index.store(answer, for: info.url, snapshot: snapshot)
+        }
+    }
+
+    /// Validates the folder against today's disk and adds one suggestion per file.
+    private func add(_ decision: Decision, for group: [FileInfo], root: URL,
+                     claimed: inout Set<String>, to result: inout SuggestionResult) throws {
+        let folder = try PathConfinement.destination(root: root, folderName: decision.folderName)
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        let isNew = decision.isNew || !exists
+        let confidence = isNew ? min(decision.confidence, .medium) : decision.confidence
+        var suggestions: [Suggestion] = []
+        var claiming = claimed
+        for info in group {
+            guard let snapshot = info.snapshot,
+                  let destination = Planner.freeName(info.name, in: folder, claimed: claiming,
+                                                     itemExists: { FileManager.default.fileExists(atPath: $0.path) })
+            else { throw SuggestionEngineError.noFreeName }
+            claiming.insert(destination.path)
+            suggestions.append(Suggestion(id: UUID(), source: info.url, snapshot: snapshot, folderName: decision.folderName,
+                                          isNewFolder: isNew, destination: destination, confidence: confidence,
+                                          reason: decision.reason))
+        }
+        claimed = claiming
+        result.suggestions += suggestions
+    }
+
+    struct ModelError: Error { let underlying: any Error }
+
+    struct Decision {
         let folderName: String
         let isNew: Bool
         let confidence: SuggestionConfidence
         let reason: String
+        /// From the model in this run, rather than remembered.
+        var fresh = true
     }
 
-    /// Asks the model in steps and works out Linden's own confidence; the
-    /// model's self-rating is never more than an upper bound.
+    /// Asks in steps and works out Linden's own confidence; the model's
+    /// self-rating is never more than an upper bound.
+    /// - Download site shared with most files of one folder, and the yes/no
+    ///   check agrees: high, without asking the model to choose.
     /// - Existing folder picked and confirmed by the yes/no check: high.
     /// - Existing folder picked but this suggester can't check: medium.
     /// - Pick rejected by the check: ask for a new folder instead. If that
     ///   still lands on the rejected folder, low, and the reason says so.
     /// - New folder: at most medium, since nothing corroborates it.
     private func decide(_ sample: FileSample, profiles: [FolderProfile]) async throws -> Decision {
+        if let decision = await siteDecision(sample, profiles: profiles) { return decision }
         var rejected: String?
         if !profiles.isEmpty {
             let choice = try await asking { try await suggester.chooseExisting(for: sample, among: profiles) }
@@ -241,7 +296,7 @@ public struct SuggestionEngine: Sendable {
         }
 
         let proposal = try await asking { try await suggester.proposeNewFolder(for: sample, existingFolders: profiles) }
-        var name = try FolderName.validate(proposal.folder)
+        let name = try FolderName.validate(proposal.folder)
         let names = profiles.map(\.name)
         let reason = String(proposal.reason.prefix(300))
         let existing = names.first { $0.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
@@ -249,12 +304,23 @@ public struct SuggestionEngine: Sendable {
         guard let existing else {
             return Decision(folderName: name, isNew: true, confidence: min(proposal.confidence, .medium), reason: reason)
         }
-        name = existing
-        if name == rejected {
-            return Decision(folderName: name, isNew: false, confidence: .low,
+        if existing == rejected {
+            return Decision(folderName: existing, isNew: false, confidence: .low,
                             reason: "Linden's check doubts this folder fits. " + reason)
         }
-        return Decision(folderName: name, isNew: false, confidence: min(proposal.confidence, .medium), reason: reason)
+        return Decision(folderName: existing, isNew: false, confidence: min(proposal.confidence, .medium), reason: reason)
+    }
+
+    /// The folder most files from the same site are in, if the check agrees
+    /// (or can't check, then medium). Nil if there's no clear folder.
+    private func siteDecision(_ sample: FileSample, profiles: [FolderProfile]) async -> Decision? {
+        guard let site = sample.source, let voted = Self.siteVote(site, among: profiles) else { return nil }
+        let reason = "Downloaded from \(site), like \(voted.sites[site] ?? 0) files already in \(voted.name)."
+        switch try? await suggester.confirm(sample, belongsIn: voted) {
+        case true?: return Decision(folderName: voted.name, isNew: false, confidence: .high, reason: reason)
+        case nil: return Decision(folderName: voted.name, isNew: false, confidence: .medium, reason: reason)
+        case false?: return nil
+        }
     }
 
     private func asking<T>(_ question: () async throws -> T) async throws -> T {
@@ -269,41 +335,6 @@ public struct SuggestionEngine: Sendable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard let first = trimmed.first else { return "" }
         return first.uppercased() + trimmed.dropFirst() + "."
-    }
-
-    /// The existing folder a proposed name is a near-duplicate of, such as
-    /// "files_extraction_new" or "Files Extraction" for "files_extraction".
-    static func snap(_ proposed: String, to existing: [String]) -> String? {
-        func squash(_ text: String) -> String {
-            text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(String.init).joined()
-        }
-        let candidate = squash(proposed)
-        return existing.first { name in
-            let current = squash(name)
-            guard min(current.count, candidate.count) >= 3 else { return current == candidate }
-            if current == candidate { return true }
-            let (short, long) = current.count < candidate.count ? (current, candidate) : (candidate, current)
-            return long.hasPrefix(short) && long.count - short.count <= 4
-        }
-    }
-
-    /// Real, visible folders directly inside the root, each with up to six
-    /// visible names from inside it. Links and hidden folders aren't offered.
-    static func existingFolders(in root: URL) throws -> [FolderProfile] {
-        try visibleNames(in: root)
-            .filter { name in
-                var info = stat()
-                return lstat(root.appendingPathComponent(name).path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
-            }
-            .map { name in
-                FolderProfile(name: name, sampleNames: Array(((try? visibleNames(in: root.appendingPathComponent(name))) ?? []).prefix(6)))
-            }
-    }
-
-    private static func visibleNames(in folder: URL) throws -> [String] {
-        try FileManager.default.contentsOfDirectory(atPath: folder.path)
-            .filter { !$0.hasPrefix(".") }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 }
 

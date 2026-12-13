@@ -14,6 +14,11 @@ on-device model suggests homes for everything else. Nothing leaves your Mac.
 - **Everything free.** No Pro tier, no quotas, no license keys.
 - **Private.** Matching, OCR, and AI run on your Mac.
 - **Safe.** Preview before acting, full history, Undo, Trash instead of delete.
+- **AI that suggests, never acts.** For files no rule matches, Apple's
+  on-device model suggests a folder, using what's already in your folders and
+  where each file was downloaded from. While Linden watches, suggestions are
+  prepared in the background and remembered, so they're ready when you look.
+  Nothing moves until you approve it.
 - **A real app.** A main window to manage folders, rules, and suggestions,
   plus a menu bar item and a `linden` command-line tool.
 

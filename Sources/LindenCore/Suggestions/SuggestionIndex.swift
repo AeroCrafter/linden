@@ -1,0 +1,169 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Darwin
+import Foundation
+
+/// A remembered suggestion for one file, before validation against today's
+/// folder (the engine re-validates every time it's used).
+public struct CachedAnswer: Sendable, Equatable {
+    public let folderName: String
+    public let isNewFolder: Bool
+    public let confidence: SuggestionConfidence
+    public let reason: String
+
+    public init(folderName: String, isNewFolder: Bool, confidence: SuggestionConfidence, reason: String) {
+        self.folderName = folderName
+        self.isNewFolder = isNewFolder
+        self.confidence = confidence
+        self.reason = reason
+    }
+}
+
+/// Remembers the model's answer per file, keyed by path and snapshot, so
+/// suggestions can be prepared in the background and shown instantly, and a
+/// file gets the same answer until it changes. Also remembers dismissals.
+///
+/// Stores only the folder name, confidence, and the model's one-line reason;
+/// never file contents. The file is readable by its owner only, and answers
+/// for files that are gone are pruned.
+public final class SuggestionIndex: @unchecked Sendable {
+    /// Answers older than this are asked again, so they keep up with new folders.
+    static let maxAge: TimeInterval = 7 * 86_400
+    private static let currentSchemaVersion = 1
+    private let lock = NSLock()
+    private let database: SQLiteDatabase
+
+    public init(url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        database = try SQLiteDatabase(path: url.path)
+        try migrate()
+    }
+
+    private init(database: SQLiteDatabase) throws {
+        self.database = database
+        try migrate()
+    }
+
+    public static func inMemory() throws -> SuggestionIndex {
+        try SuggestionIndex(database: SQLiteDatabase(path: ":memory:"))
+    }
+
+    private func migrate() throws {
+        guard case .integer(let version) = try database.query("PRAGMA user_version").first?.first,
+              version < Self.currentSchemaVersion else { return }
+        try database.transaction {
+            try database.executeScript("""
+                CREATE TABLE answers (
+                    path TEXT PRIMARY KEY,
+                    parent TEXT NOT NULL,
+                    device INTEGER NOT NULL,
+                    inode INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    modified_ns INTEGER NOT NULL,
+                    folder TEXT,
+                    is_new INTEGER NOT NULL DEFAULT 0,
+                    confidence TEXT,
+                    reason TEXT,
+                    stored REAL NOT NULL,      -- seconds since 2001-01-01
+                    dismissed INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX answers_parent ON answers(parent);
+                """)
+            try database.execute("PRAGMA user_version = \(Self.currentSchemaVersion)")   // an Int, not user input
+        }
+    }
+
+    /// Folders are keyed by their real path, so /var/… and /private/var/…
+    /// (or any other spelling through a link) are the same folder.
+    private static func folderKey(_ folder: URL) -> String {
+        guard let resolved = realpath(folder.path, nil) else { return folder.standardizedFileURL.path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    private func snapshotValues(_ snapshot: FileSnapshot) -> [SQLiteValue] {
+        [.integer(Int64(bitPattern: snapshot.device)), .integer(Int64(bitPattern: snapshot.inode)),
+         .integer(snapshot.size), .integer(snapshot.modifiedNanoseconds)]
+    }
+
+    private static let matchesSnapshot = "device = ? AND inode = ? AND size = ? AND modified_ns = ?"
+
+    public func answer(for url: URL, snapshot: FileSnapshot, now: Date = Date()) throws -> CachedAnswer? {
+        let rows = try lock.withLock {
+            try database.query("""
+                SELECT folder, is_new, confidence, reason FROM answers
+                WHERE path = ? AND \(Self.matchesSnapshot) AND dismissed = 0 AND folder IS NOT NULL AND stored >= ?
+                """, [.text(url.path)] + snapshotValues(snapshot)
+                    + [.real(now.addingTimeInterval(-Self.maxAge).timeIntervalSinceReferenceDate)])
+        }
+        guard let row = rows.first, case .text(let folder) = row[0], case .integer(let isNew) = row[1],
+              case .text(let rawConfidence) = row[2], let confidence = SuggestionConfidence(rawValue: rawConfidence),
+              case .text(let reason) = row[3] else { return nil }
+        return CachedAnswer(folderName: folder, isNewFolder: isNew != 0, confidence: confidence, reason: reason)
+    }
+
+    public func store(_ answer: CachedAnswer, for url: URL, snapshot: FileSnapshot, now: Date = Date()) throws {
+        try lock.withLock {
+            try database.execute("""
+                INSERT OR REPLACE INTO answers (path, parent, device, inode, size, modified_ns,
+                                                folder, is_new, confidence, reason, stored, dismissed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """, [.text(url.path), .text(Self.folderKey(url.deletingLastPathComponent()))] + snapshotValues(snapshot) + [
+                    .text(answer.folderName), .integer(answer.isNewFolder ? 1 : 0), .text(answer.confidence.rawValue),
+                    .text(String(answer.reason.prefix(300))), .real(now.timeIntervalSinceReferenceDate),
+                ])
+        }
+    }
+
+    /// Hides the file from suggestions until it changes.
+    public func dismiss(_ url: URL, snapshot: FileSnapshot) throws {
+        try lock.withLock {
+            try database.execute("""
+                INSERT OR REPLACE INTO answers (path, parent, device, inode, size, modified_ns, stored, dismissed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                """, [.text(url.path), .text(Self.folderKey(url.deletingLastPathComponent()))] + snapshotValues(snapshot)
+                    + [.real(Date().timeIntervalSinceReferenceDate)])
+        }
+    }
+
+    public func isDismissed(_ url: URL, snapshot: FileSnapshot) throws -> Bool {
+        try lock.withLock {
+            try !database.query("SELECT 1 FROM answers WHERE path = ? AND \(Self.matchesSnapshot) AND dismissed = 1",
+                                [.text(url.path)] + snapshotValues(snapshot)).isEmpty
+        }
+    }
+
+    /// New folders already suggested for files directly in `folder`, with
+    /// those files' names, so later files can be offered the same folder.
+    public func newFolders(in folder: URL) throws -> [FolderProfile] {
+        let rows = try lock.withLock {
+            try database.query("""
+                SELECT folder, path FROM answers WHERE parent = ? AND is_new = 1 AND dismissed = 0 ORDER BY folder, path
+                """, [.text(Self.folderKey(folder))])
+        }
+        var order: [String] = []
+        var names: [String: [String]] = [:]
+        for row in rows {
+            guard case .text(let name) = row[0], case .text(let path) = row[1] else { continue }
+            if names[name] == nil { order.append(name) }
+            names[name, default: []].append((path as NSString).lastPathComponent)
+        }
+        return order.map { FolderProfile(name: $0, sampleNames: Array(names[$0, default: []].prefix(6))) }
+    }
+
+    /// Forgets files directly in `folder` that aren't in `paths`.
+    public func prune(in folder: URL, keeping paths: Set<String>) throws {
+        try lock.withLock {
+            let rows = try database.query("SELECT path FROM answers WHERE parent = ?", [.text(Self.folderKey(folder))])
+            try database.transaction {
+                for row in rows {
+                    guard case .text(let path) = row[0], !paths.contains(path) else { continue }
+                    try database.execute("DELETE FROM answers WHERE path = ?", [.text(path)])
+                }
+            }
+        }
+    }
+}

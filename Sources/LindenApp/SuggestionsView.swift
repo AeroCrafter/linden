@@ -31,11 +31,17 @@ struct SuggestionsView: View {
                     ForEach(model.folders) { Text($0.url.lastPathComponent).tag(Optional($0.id)) }
                 }
                 HStack {
-                    Text("Apple Intelligence looks at files no rule matches and suggests where they belong. "
-                         + "It runs on this Mac, and nothing moves until you approve it.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Apple Intelligence looks at files no rule matches and suggests where they belong. "
+                             + "It runs on this Mac, and nothing moves until you approve it.")
+                        Text("While Linden is watching, suggestions are prepared in the background as files arrive.")
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    if model.isFindingSuggestions { ProgressView().controlSize(.small) }
+                    if let folderID, model.isFindingSuggestions || model.preparingFolders.contains(folderID) {
+                        ProgressView().controlSize(.small)
+                        Text(model.isFindingSuggestions ? "Finding…" : "Preparing…").font(.caption).foregroundStyle(.secondary)
+                    }
                     Button("Find Suggestions") {
                         guard let folderID else { return }
                         Task { await model.findSuggestions(in: folderID) }

@@ -1,0 +1,282 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Darwin
+import Foundation
+import Testing
+@testable import LindenCore
+
+/// Marks a file as downloaded from `urls`, the way browsers do.
+func setWhereFroms(_ file: URL, _ urls: [String]) throws {
+    let data = try PropertyListSerialization.data(fromPropertyList: urls, format: .binary, options: 0)
+    try setRawWhereFroms(file, data)
+}
+
+func setRawWhereFroms(_ file: URL, _ data: Data) throws {
+    let status = data.withUnsafeBytes { bytes in
+        setxattr(file.path, DownloadSource.attributeName, bytes.baseAddress, data.count, 0, XATTR_NOFOLLOW)
+    }
+    if status != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+}
+
+@Suite("DownloadSource: where a file was downloaded from")
+struct DownloadSourceTests {
+    let tmp: TempDir
+    let file: URL
+
+    init() throws {
+        tmp = try TempDir()
+        file = tmp.url.appendingPathComponent("a.pdf")
+        try Data("x".utf8).write(to: file)
+    }
+
+    @Test("Reads the site from the browser's download record")
+    func readsSite() throws {
+        try setWhereFroms(file, ["https://loop.dcu.ie/pluginfile.php/123/a.pdf", "https://loop.dcu.ie/course/view.php"])
+        #expect(DownloadSource.site(of: file) == "dcu.ie")
+    }
+
+    @Test("Sites are the registrable domain", arguments: [
+        ("loop.dcu.ie", "dcu.ie"), ("www.example.co.uk", "example.co.uk"), ("github.com", "github.com"),
+        ("objects.githubusercontent.com", "githubusercontent.com"), ("LOOP.DCU.IE", "dcu.ie"), ("x.ac.uk", "x.ac.uk"),
+    ])
+    func registrable(host: String, site: String) {
+        #expect(DownloadSource.site(forHost: host) == site)
+    }
+
+    @Test("Hosts that aren't plain domain names are ignored",
+          arguments: ["localhost", "192.168.1.10", "", "exa_mple.com", String(repeating: "a", count: 300) + ".com", "xn--.com."])
+    func rejectsOddHosts(host: String) {
+        #expect(DownloadSource.site(forHost: host) == nil)
+    }
+
+    @Test("No record, a damaged record, or non-web addresses give no site")
+    func nothingUseful() throws {
+        #expect(DownloadSource.site(of: file) == nil)
+        try setRawWhereFroms(file, Data("not a plist".utf8))
+        #expect(DownloadSource.site(of: file) == nil)
+        try setWhereFroms(file, ["file:///Users/me/a.pdf", "javascript:alert(1)", "mailto:x@y.com"])
+        #expect(DownloadSource.site(of: file) == nil)
+    }
+
+    @Test("An oversized record is not read")
+    func oversized() throws {
+        try setWhereFroms(file, ["https://dcu.ie/" + String(repeating: "a", count: 100_000)])
+        #expect(DownloadSource.site(of: file) == nil)
+    }
+
+    @Test("A link's target is never read")
+    func noFollow() throws {
+        try setWhereFroms(file, ["https://dcu.ie/a.pdf"])
+        let link = tmp.url.appendingPathComponent("link.pdf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        #expect(DownloadSource.site(of: link) == nil)
+    }
+}
+
+@Suite("SuggestionIndex: remembered answers, so suggestions are quick and stable")
+struct SuggestionIndexTests {
+    let tmp: TempDir
+    let index: SuggestionIndex
+    let root: URL
+    let snapshot = FileSnapshot(device: 1, inode: 2, size: 3, modifiedNanoseconds: 4)
+    let answer = CachedAnswer(folderName: "Travel", isNewFolder: false, confidence: .high, reason: "A trip.")
+
+    init() throws {
+        tmp = try TempDir()
+        index = try SuggestionIndex(url: tmp.url.appendingPathComponent("Linden/suggestions.sqlite"))
+        root = tmp.url.appendingPathComponent("Downloads")
+    }
+
+    var file: URL { root.appendingPathComponent("flight.pdf") }
+
+    @Test("An answer is returned for the same, unchanged file")
+    func roundTrip() throws {
+        try index.store(answer, for: file, snapshot: snapshot, now: fixedNow)
+        #expect(try index.answer(for: file, snapshot: snapshot, now: fixedNow) == answer)
+    }
+
+    @Test("A changed file, or an answer older than a week, is asked again")
+    func invalidation() throws {
+        try index.store(answer, for: file, snapshot: snapshot, now: fixedNow)
+        let changed = FileSnapshot(device: 1, inode: 2, size: 99, modifiedNanoseconds: 4)
+        #expect(try index.answer(for: file, snapshot: changed, now: fixedNow) == nil)
+        #expect(try index.answer(for: file, snapshot: snapshot, now: fixedNow.addingTimeInterval(8 * 86_400)) == nil)
+    }
+
+    @Test("Dismissed files stay dismissed until they change")
+    func dismissal() throws {
+        try index.dismiss(file, snapshot: snapshot)
+        #expect(try index.isDismissed(file, snapshot: snapshot))
+        #expect(try !index.isDismissed(file, snapshot: FileSnapshot(device: 1, inode: 2, size: 99, modifiedNanoseconds: 4)))
+    }
+
+    @Test("New folders already suggested in a folder are remembered with their files")
+    func newFolders() throws {
+        try index.store(CachedAnswer(folderName: "Resumes", isNewFolder: true, confidence: .medium, reason: ""),
+                        for: root.appendingPathComponent("cv.pdf"), snapshot: snapshot, now: fixedNow)
+        try index.store(answer, for: file, snapshot: snapshot, now: fixedNow)
+        try index.store(CachedAnswer(folderName: "Other", isNewFolder: true, confidence: .medium, reason: ""),
+                        for: tmp.url.appendingPathComponent("Desktop/x.pdf"), snapshot: snapshot, now: fixedNow)
+        #expect(try index.newFolders(in: root) == [FolderProfile(name: "Resumes", sampleNames: ["cv.pdf"])])
+    }
+
+    @Test("Answers for files that are gone are pruned")
+    func prune() throws {
+        let kept = root.appendingPathComponent("kept.pdf")
+        try index.store(answer, for: file, snapshot: snapshot, now: fixedNow)
+        try index.store(answer, for: kept, snapshot: snapshot, now: fixedNow)
+        try index.prune(in: root, keeping: [kept.path])
+        #expect(try index.answer(for: file, snapshot: snapshot, now: fixedNow) == nil)
+        #expect(try index.answer(for: kept, snapshot: snapshot, now: fixedNow) == answer)
+    }
+
+    @Test("The index file is readable by the owner only")
+    func permissions() throws {
+        try index.store(answer, for: file, snapshot: snapshot, now: fixedNow)
+        let path = tmp.url.appendingPathComponent("Linden/suggestions.sqlite").path
+        let mode = try #require(try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int)
+        #expect(mode & 0o077 == 0)
+    }
+}
+
+@Suite("SuggestionEngine with the index and download sources")
+struct IndexedSuggestionTests {
+    let fixture: ExecutionFixture
+    let index: SuggestionIndex
+    let dcu: URL
+
+    init() throws {
+        fixture = try ExecutionFixture()
+        index = try SuggestionIndex.inMemory()
+        dcu = fixture.root.appendingPathComponent("DCU")
+        try FileManager.default.createDirectory(at: dcu, withIntermediateDirectories: false)
+        for name in ["lecture1.txt", "lecture2.txt"] {
+            try setWhereFroms(try fixture.write(name, in: dcu), ["https://loop.dcu.ie/\(name)"])
+        }
+    }
+
+    func engine(_ suggester: ScriptedSuggester, limit: Int = 25) -> SuggestionEngine {
+        SuggestionEngine(suggester: suggester, limit: limit, index: index)
+    }
+
+    let housing = ScriptedSuggester({ _, _ in FolderProposal(folder: "Housing", confidence: .medium, reason: "A lease.") },
+                                    confirm: { _, _ in true })
+
+    @Test("A file from the same site as a folder's files goes there, confirmed, without the forced choice")
+    func siteVote() async throws {
+        try setWhereFroms(try fixture.write("assignment.txt"), ["https://www.dcu.ie/a.txt"])
+        let suggester = ScriptedSuggester({ _, _ in FolderProposal(folder: "Housing", confidence: .high, reason: "") },
+                                          confirm: { _, folder in folder.name == "DCU" })
+        let suggestion = try #require(try await engine(suggester).suggest(root: fixture.root, rules: []).suggestions.first)
+        #expect(suggestion.folderName == "DCU" && suggestion.confidence == .high)
+        #expect(suggestion.reason.contains("dcu.ie"))
+        #expect(suggester.asked.isEmpty)
+    }
+
+    @Test("If the check rejects the site's folder, the model decides as usual")
+    func siteVoteRejected() async throws {
+        try setWhereFroms(try fixture.write("lease.txt"), ["https://dcu.ie/lease.txt"])
+        let suggester = ScriptedSuggester({ _, _ in FolderProposal(folder: "Housing", confidence: .medium, reason: "") },
+                                          confirm: { _, folder in folder.name != "DCU" })
+        let result = try await engine(suggester).suggest(root: fixture.root, rules: [])
+        #expect(result.suggestions.first?.folderName == "Housing")
+        #expect(suggester.asked.count == 1)
+    }
+
+    @Test("A site spread across folders, or seen only once, isn't a signal")
+    func weakSite() async throws {
+        let other = fixture.root.appendingPathComponent("Other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        try setWhereFroms(try fixture.write("o1.txt", in: other), ["https://loop.dcu.ie/o1"])
+        try setWhereFroms(try fixture.write("o2.txt", in: other), ["https://loop.dcu.ie/o2"])
+        try setWhereFroms(try fixture.write("lease.txt"), ["https://dcu.ie/lease.txt"])
+        _ = try await engine(housing).suggest(root: fixture.root, rules: [])
+        #expect(housing.asked.count == 1)
+    }
+
+    @Test("The model is told the site")
+    func siteInSample() async throws {
+        try setWhereFroms(try fixture.write("lease.txt"), ["https://rent.example.com/lease"])
+        _ = try await engine(housing).suggest(root: fixture.root, rules: [])
+        #expect(housing.asked.first?.source == "example.com")
+    }
+
+    @Test("A second run reuses remembered answers and asks the model nothing")
+    func cached() async throws {
+        try fixture.write("lease.txt")
+        let first = try await engine(housing).suggest(root: fixture.root, rules: [])
+        let second = try await engine(housing).suggest(root: fixture.root, rules: [])
+        #expect(housing.asked.count == 1)
+        #expect(second.suggestions.map(\.folderName) == first.suggestions.map(\.folderName))
+        #expect(second.suggestions.map(\.confidence) == first.suggestions.map(\.confidence))
+        #expect(second.asked == 0 && first.asked == 1)
+    }
+
+    @Test("A file that changed is asked again")
+    func changedFile() async throws {
+        let file = try fixture.write("lease.txt")
+        let first = try await engine(housing).suggest(root: fixture.root, rules: [])
+        try Data("a different lease, longer".utf8).write(to: file)
+        let second = try await engine(housing).suggest(root: fixture.root, rules: [])
+        #expect(first.asked == 1 && second.asked == 1)
+    }
+
+    @Test("The limit counts only files the model is asked about")
+    func limitCountsNewOnly() async throws {
+        for name in ["alpha", "bravo", "charlie"] { try fixture.write("\(name).txt") }
+        _ = try await engine(housing, limit: 2).suggest(root: fixture.root, rules: [])
+        let second = try await engine(housing, limit: 2).suggest(root: fixture.root, rules: [])
+        #expect(second.suggestions.count == 3)
+        #expect(housing.asked.count == 3)
+    }
+
+    @Test("Newest files are asked about first")
+    func newestFirst() async throws {
+        let old = try fixture.write("old.txt")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -86_400)], ofItemAtPath: old.path)
+        try fixture.write("new.txt")
+        _ = try await engine(housing, limit: 1).suggest(root: fixture.root, rules: [])
+        #expect(housing.asked.map(\.name) == ["new.txt"])
+    }
+
+    @Test("A new folder suggested in an earlier run is offered to later files")
+    func newFolderAcrossRuns() async throws {
+        try fixture.write("lease.txt")
+        _ = try await engine(housing).suggest(root: fixture.root, rules: [])
+        try fixture.write("tenancy.txt")
+        let seen = ScriptedSuggester({ _, folders in
+            #expect(folders.contains { $0.name == "Housing" && $0.sampleNames == ["lease.txt"] })
+            return FolderProposal(folder: "Housing", confidence: .medium, reason: "")
+        }, confirm: { _, _ in true })
+        let result = try await engine(seen).suggest(root: fixture.root, rules: [])
+        #expect(result.suggestions.filter { $0.folderName == "Housing" }.allSatisfy { $0.isNewFolder && $0.confidence == .medium })
+    }
+
+    @Test("Dismissed files aren't suggested again")
+    func dismissed() async throws {
+        try fixture.write("lease.txt")
+        let first = try await engine(housing).suggest(root: fixture.root, rules: [])
+        let suggestion = try #require(first.suggestions.first)
+        try index.dismiss(suggestion.source, snapshot: suggestion.snapshot)
+        #expect(try await engine(housing).suggest(root: fixture.root, rules: []).suggestions.isEmpty)
+    }
+
+    @Test("Progress is reported as each answer arrives")
+    func progress() async throws {
+        for name in ["alpha", "bravo"] { try fixture.write("\(name).txt") }
+        let counts = Counter()
+        _ = try await engine(housing).suggest(root: fixture.root, rules: []) { partial in
+            counts.append(partial.suggestions.count)
+        }
+        #expect(counts.values == [1, 2])
+    }
+}
+
+final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _values: [Int] = []
+    var values: [Int] { lock.withLock { _values } }
+    func append(_ value: Int) { lock.withLock { _values.append(value) } }
+}

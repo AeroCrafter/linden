@@ -143,13 +143,17 @@ struct SuggestionConfidenceTests {
     func newFoldersShared() async throws {
         try fixture.write("alpha-cv.txt")
         try fixture.write("zulu-resume.txt")
+        let offered = Counter()
         let suggester = ScriptedSuggester({ file, folders in
-            if file.name == "zulu-resume.txt" {
-                #expect(folders.contains(FolderProfile(name: "Resumes", sampleNames: ["alpha-cv.txt"])))
+            // Whichever file comes second is offered the first one's folder.
+            if let resumes = folders.first(where: { $0.name == "Resumes" }) {
+                #expect(resumes.sampleNames.count == 1 && resumes.sampleNames != [file.name])
+                offered.append(1)
             }
             return FolderProposal(folder: "Resumes", confidence: .medium, reason: "")
         }, confirm: { _, _ in true })
         let result = try await SuggestionEngine(suggester: suggester).suggest(root: fixture.root, rules: [])
+        #expect(offered.values.count >= 1)
         #expect(result.suggestions.map(\.folderName) == ["Resumes", "Resumes"])
         #expect(result.suggestions.map(\.isNewFolder) == [true, true])
         #expect(result.suggestions.map(\.confidence) == [.medium, .medium])

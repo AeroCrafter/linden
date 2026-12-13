@@ -92,6 +92,13 @@ enum EvalFixture {
             for (name, text) in files { try write(name: name, text: text, in: url) }
         }
         for item in items { try write(name: item.name, text: item.text, in: root) }
+        // Downloaded from the university's site, as a browser records it.
+        let dcu = root.appendingPathComponent("DCU")
+        for name in ["MNA1101_Week2_Lecture_Slides.pdf", "Student_Handbook_2026.pdf", "Timetable_Semester1.pdf"] {
+            try setWhereFroms(dcu.appendingPathComponent(name), ["https://loop.dcu.ie/pluginfile.php/\(name)"])
+        }
+        try setWhereFroms(root.appendingPathComponent("MNA1129_Individual_Assignment_Alex_Morgan_Lee.pdf"),
+                          ["https://loop.dcu.ie/mod/assign/MNA1129.pdf"])
     }
 
     static func write(name: String, text: String?, in folder: URL) throws {
@@ -164,10 +171,17 @@ struct SuggestionEvalTests {
         let root = tmp.url.resolvingSymlinksInPath().appendingPathComponent("Downloads", isDirectory: true)
         try EvalFixture.build(in: root)
         let clock = ContinuousClock()
+        let engine = SuggestionEngine(suggester: AppleIntelligenceSuggester(), index: try SuggestionIndex.inMemory())
         let start = clock.now
-        let result = try await SuggestionEngine(suggester: AppleIntelligenceSuggester()).suggest(root: root, rules: [])
+        let result = try await engine.suggest(root: root, rules: [])
+        let firstRun = clock.now - start
+        let again = clock.now
+        let second = try await engine.suggest(root: root, rules: [])
         let score = EvalFixture.score(result)
-        print("\n=== Suggestion eval ===\n\(score)\ntook \(clock.now - start) for \(score.total) files\n")
+        print("\n=== Suggestion eval ===\n\(score)\ntook \(firstRun) for \(score.total) files; "
+              + "again with the index: \(clock.now - again), asked \(second.asked)\n")
+        #expect(second.asked == 0)
+        #expect(second.suggestions.map(\.folderName) == result.suggestions.map(\.folderName))
         // Quality bars. Baseline before the staged pipeline: 3-6/9 correct,
         // series split across folders. "Introduction to Python" vs a folder of
         // Python scripts is genuinely ambiguous and sometimes goes there.

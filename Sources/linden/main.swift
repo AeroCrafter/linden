@@ -118,7 +118,7 @@ case ("watch", 3), ("watch", 4):
     } catch {
         fail(String(describing: error))
     }
-    let service = AutomationService(runner: PlanRunner(history: openHistory())) { report in
+    let service = AutomationService(runner: PlanRunner(history: openHistory()), onReport: { report in
         for entry in report.applied {
             let verb = entry.kind == .move ? "moved  " : "trashed"
             let name = (entry.originalPath as NSString).lastPathComponent
@@ -127,7 +127,7 @@ case ("watch", 3), ("watch", 4):
         for failure in report.failures {
             print("failed \(failure.source.lastPathComponent)  (\(failure.reason.explanation))")
         }
-    }
+    })
     service.setFolders([WatchedFolder(url: root, rules: rules)])
     service.start()
     print("Watching \(root.path). Press Ctrl-C to stop.")

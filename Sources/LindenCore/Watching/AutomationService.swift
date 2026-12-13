@@ -77,14 +77,19 @@ public final class AutomationService: @unchecked Sendable {
     private let runner: PlanRunner
     private let tickInterval: TimeInterval
     private let onReport: @Sendable (RunReport) -> Void
+    private let onChange: @Sendable (URL) -> Void
     private var watcher: FSEventsWatcher?
     private var folders: [WatchedFolder] = []
     private var isRunning = false
     private var tickScheduled = false
 
+    /// `onChange` gets the watched folder's URL whenever something in it
+    /// changes, matched or not (used to prepare AI suggestions).
     public init(runner: PlanRunner, settleDelay: TimeInterval = 2,
+                onChange: @escaping @Sendable (URL) -> Void = { _ in },
                 onReport: @escaping @Sendable (RunReport) -> Void = { _ in }) {
         self.runner = runner
+        self.onChange = onChange
         automation = FolderAutomation(runner: runner, settleDelay: settleDelay)
         tickInterval = max(0.1, settleDelay / 2)
         self.onReport = onReport
@@ -129,6 +134,7 @@ public final class AutomationService: @unchecked Sendable {
     }
 
     private func changed(_ root: URL) {
+        onChange(root)
         automation.markChanged(root)
         scheduleTick()
     }

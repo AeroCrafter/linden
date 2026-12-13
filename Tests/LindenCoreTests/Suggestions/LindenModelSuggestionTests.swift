@@ -15,10 +15,12 @@ struct LindenModelSuggestionTests {
         fixture = try ExecutionFixture()
     }
 
-    func makeModel(suggester: (any FolderSuggester)?, unavailableReason: String? = nil) throws -> (LindenModel, WatchedFolder.ID) {
+    func makeModel(suggester: (any FolderSuggester)?, unavailableReason: String? = nil,
+                   index: SuggestionIndex? = nil) throws -> (LindenModel, WatchedFolder.ID) {
         let model = LindenModel(config: ConfigStore(url: fixture.tmp.url.appendingPathComponent("config.json")),
                                 history: fixture.store, service: AutomationService(runner: fixture.runner),
-                                suggester: suggester, suggesterUnavailableReason: unavailableReason)
+                                suggester: suggester, suggesterUnavailableReason: unavailableReason,
+                                suggestionIndex: index, preparationDelay: .zero)
         model.addFolder(fixture.root)
         let id = try #require(model.folders.first?.id)
         fixture.rules.forEach { model.saveRule($0, in: id) }
@@ -79,5 +81,46 @@ struct LindenModelSuggestionTests {
         await model.findSuggestions(in: id)
         #expect(model.suggestions(for: id).isEmpty)
         #expect(model.suggestionProblems(for: id).count == 1)
+    }
+
+    @Test("Suggestions prepared in the background appear without asking the model again")
+    func prepared() async throws {
+        let (model, id) = try makeModel(suggester: travel, index: try SuggestionIndex.inMemory())
+        try fixture.write("flight.txt")
+        await model.prepareSuggestions(in: id)
+        #expect(model.suggestions(for: id).map(\.folderName) == ["Travel"])
+        await model.findSuggestions(in: id)
+        #expect(travel.asked.count == 1)
+        #expect(model.suggestions(for: id).count == 1)
+    }
+
+    @Test("A change in a watched folder prepares suggestions after it settles")
+    func changeTriggersPreparation() async throws {
+        let (model, id) = try makeModel(suggester: travel, index: try SuggestionIndex.inMemory())
+        try fixture.write("flight.txt")
+        model.folderChanged(fixture.root)
+        await model.waitForPreparation()
+        #expect(model.suggestions(for: id).map(\.source.lastPathComponent) == ["flight.txt"])
+    }
+
+    @Test("Without an index, nothing is prepared in the background")
+    func noIndexNoBackground() async throws {
+        let (model, id) = try makeModel(suggester: travel)
+        try fixture.write("flight.txt")
+        model.folderChanged(fixture.root)
+        await model.waitForPreparation()
+        #expect(model.suggestions(for: id).isEmpty)
+        #expect(travel.asked.isEmpty)
+    }
+
+    @Test("A dismissed suggestion doesn't come back on the next search")
+    func dismissRemembered() async throws {
+        let (model, id) = try makeModel(suggester: travel, index: try SuggestionIndex.inMemory())
+        try fixture.write("flight.txt")
+        await model.findSuggestions(in: id)
+        let suggestion = try #require(model.suggestions(for: id).first)
+        model.dismiss(suggestion.id, in: id)
+        await model.findSuggestions(in: id)
+        #expect(model.suggestions(for: id).isEmpty)
     }
 }

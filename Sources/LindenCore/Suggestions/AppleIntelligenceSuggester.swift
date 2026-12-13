@@ -83,6 +83,9 @@ public struct AppleIntelligenceSuggester: FolderSuggester {
             "Kind: \(file.kind.folderName)",
             "Created: \(file.created.formatted(date: .abbreviated, time: .omitted))",
         ]
+        if let source = file.source {
+            lines.append("Downloaded from: \(source)")
+        }
         if !file.relatedNames.isEmpty {
             lines.append("Files in the same series (they go to the same folder): "
                          + file.relatedNames.prefix(8).map(sanitize).joined(separator: ", "))
