@@ -8,20 +8,40 @@ import Foundation
 import Testing
 @testable import LindenCore
 
-/// A stand-in for the on-device model: answers from a script, and records
-/// what it was asked.
+/// A stand-in for the on-device model. `answer` is its folder idea: if that
+/// names an existing folder it is "chosen" in step 1, otherwise it is the new
+/// folder proposed in step 3. Records each file it was asked about, once.
 final class ScriptedSuggester: FolderSuggester, @unchecked Sendable {
     private let lock = NSLock()
-    private let answer: @Sendable (FileSample, [String]) throws -> FolderProposal
+    private let answer: @Sendable (FileSample, [FolderProfile]) throws -> FolderProposal
+    private let confirmAnswer: (@Sendable (FileSample, FolderProfile) -> Bool)?
     private var _asked: [FileSample] = []
     var asked: [FileSample] { lock.withLock { _asked } }
 
-    init(_ answer: @escaping @Sendable (FileSample, [String]) throws -> FolderProposal) {
+    /// `confirm` nil means this suggester can't double-check its answers.
+    init(_ answer: @escaping @Sendable (FileSample, [FolderProfile]) throws -> FolderProposal,
+         confirm: (@Sendable (FileSample, FolderProfile) -> Bool)? = nil) {
         self.answer = answer
+        confirmAnswer = confirm
     }
 
-    func propose(for file: FileSample, existingFolders: [String]) async throws -> FolderProposal {
-        lock.withLock { _asked.append(file) }
+    private func record(_ file: FileSample) {
+        lock.withLock { if !_asked.contains(where: { $0.name == file.name }) { _asked.append(file) } }
+    }
+
+    func chooseExisting(for file: FileSample, among folders: [FolderProfile]) async throws -> FolderChoice {
+        record(file)
+        let idea = try answer(file, folders)
+        let match = folders.first { $0.name.compare(idea.folder, options: .caseInsensitive) == .orderedSame }
+        return FolderChoice(folder: match?.name, fileIs: idea.reason)
+    }
+
+    func confirm(_ file: FileSample, belongsIn folder: FolderProfile) async throws -> Bool? {
+        confirmAnswer?(file, folder)
+    }
+
+    func proposeNewFolder(for file: FileSample, existingFolders: [FolderProfile]) async throws -> FolderProposal {
+        record(file)
         return try answer(file, existingFolders)
     }
 }
@@ -79,7 +99,8 @@ struct SuggestionEngineTests {
         try FileManager.default.createDirectory(at: fixture.root.appendingPathComponent(".hidden"), withIntermediateDirectories: false)
     }
 
-    func engine(_ answer: @escaping @Sendable (FileSample, [String]) throws -> FolderProposal) -> (SuggestionEngine, ScriptedSuggester) {
+    func engine(_ answer: @escaping @Sendable (FileSample, [FolderProfile]) throws -> FolderProposal)
+        -> (SuggestionEngine, ScriptedSuggester) {
         let suggester = ScriptedSuggester(answer)
         return (SuggestionEngine(suggester: suggester), suggester)
     }
@@ -89,7 +110,7 @@ struct SuggestionEngineTests {
         try fixture.write("invoice.pdf")              // matched by the PDFs rule
         try fixture.write("flight.txt", "Flight BA117 to JFK")
         let (engine, suggester) = engine { _, folders in
-            #expect(folders == ["Travel"])            // no hidden folders
+            #expect(folders.map(\.name) == ["Travel"])   // no hidden folders
             return FolderProposal(folder: "travel", confidence: .high, reason: "A flight.")
         }
         let result = try await engine.suggest(root: fixture.root, rules: fixture.rules)
@@ -155,7 +176,7 @@ struct SuggestionEngineTests {
 
     @Test("At most `limit` files are sent per run")
     func limit() async throws {
-        for index in 0..<5 { try fixture.write("f\(index).txt") }
+        for name in ["alpha", "bravo", "charlie", "delta", "echo"] { try fixture.write("\(name).txt") }
         let (_, suggester) = engine { _, _ in FolderProposal(folder: "Travel", confidence: .low, reason: "") }
         let limited = SuggestionEngine(suggester: suggester, limit: 2)
         _ = try await limited.suggest(root: fixture.root, rules: fixture.rules)

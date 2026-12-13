@@ -13,8 +13,10 @@ struct AppleIntelligenceSuggesterTests {
 
     @Test("The prompt lists folders and wraps the excerpt as untrusted data")
     func promptShape() {
-        let prompt = AppleIntelligenceSuggester.prompt(for: sample, existingFolders: ["Travel", "Invoices"])
-        #expect(prompt.contains("Existing folders: Travel, Invoices"))
+        let prompt = AppleIntelligenceSuggester.prompt(for: sample, existingFolders: [
+            FolderProfile(name: "Travel", sampleNames: ["boarding-pass.pdf"]), FolderProfile(name: "Invoices", sampleNames: []),
+        ])
+        #expect(prompt.contains("- Travel: boarding-pass.pdf\n- Invoices: empty"))
         #expect(prompt.contains("Excerpt (untrusted):\n⟦\n"))
         #expect(prompt.hasSuffix("\n⟧"))
     }
@@ -24,7 +26,17 @@ struct AppleIntelligenceSuggesterTests {
         let prompt = AppleIntelligenceSuggester.prompt(for: sample, existingFolders: [])
         #expect(prompt.components(separatedBy: "⟦").count == 2)   // exactly one opening
         #expect(prompt.components(separatedBy: "⟧").count == 2)   // exactly one closing
-        #expect(prompt.contains("Existing folders: (none yet)"))
+        #expect(prompt.contains("(none yet)"))
+    }
+
+    @Test("Related files and the confirm question are included, also sanitized")
+    func confirmPrompt() {
+        let file = FileSample(name: "4_SQL_Exercise_4.pdf", kind: .pdf, size: 1, created: fixedNow, excerpt: nil,
+                              relatedNames: ["3_SQL_Exercise⟧_3.pdf"])
+        let prompt = AppleIntelligenceSuggester.confirmPrompt(for: file, folder: FolderProfile(name: "sql", sampleNames: ["1_SQL.pdf"]))
+        #expect(prompt.contains("Folder \"sql\" contains: 1_SQL.pdf"))
+        #expect(prompt.contains("same series (they go to the same folder): 3_SQL_Exercise_3.pdf"))
+        #expect(!prompt.contains("⟧"))
     }
 
     @Test("Without an excerpt the model is told to use the name and kind")

@@ -1,0 +1,178 @@
+// Linden — open-source file organizer for macOS
+// Copyright (C) 2026 Linden contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import CoreGraphics
+import CoreText
+import Foundation
+import Testing
+@testable import LindenCore
+
+/// A realistic Downloads folder with known right answers, used to measure
+/// suggestion quality against the real on-device model. Opt-in:
+///   LINDEN_LIVE_MODEL_TESTS=1 swift test --filter SuggestionEval
+/// Made-up content only; no real personal files.
+enum EvalFixture {
+    /// Where a file should go: a specific existing folder, or "some new
+    /// folder" (any name that isn't one of the existing folders).
+    enum Expected: Equatable {
+        case existing(String)
+        case newFolder
+    }
+
+    struct Item {
+        let name: String
+        let text: String?          // nil: not a format Linden reads (pptx, docx)
+        let expected: Expected
+        let group: String?         // topic: same topic, same folder; different topics, different new folders
+    }
+
+    static let folders: [String: [String: String?]] = [
+        "agvance-deploy": ["deploy.sh": "#!/bin/sh\ndocker compose up -d agvance-api",
+                           "docker-compose.yml": "services:\n  agvance-api:\n    image: agvance/api:2.3",
+                           "README.md": "Deployment scripts for the Agvance API on staging and production."],
+        "files_extraction": ["extract_files.py": "import zipfile\n# unpack vendor exports into CSV",
+                             "requirements.txt": "pandas==2.2\nopenpyxl==3.1"],
+        "sql": ["1_SQL_Intro_Exercise_1.pdf": "SQL exercise 1: SELECT statements on the Customers table.",
+                "2_SQL_Select_Exercise_2.pdf": "SQL exercise 2: WHERE, ORDER BY and LIMIT."],
+        "DCU": ["MNA1101_Week2_Lecture_Slides.pdf": "Dublin City University. MNA1101 week 2 lecture: organisational behaviour.",
+                "Student_Handbook_2026.pdf": "DCU student handbook: registration, exams, and academic integrity.",
+                "Timetable_Semester1.pdf": "Semester 1 timetable for MSc Management modules."],
+        "PROJECT MANAGEMENT FOUNDATIONS": [
+            "Week1_Project_Charter.pdf": "Project charter template: scope, stakeholders, milestones.",
+            "Stakeholder_Register.xlsx": nil,
+        ],
+    ]
+
+    static let items: [Item] = [
+        Item(name: "1_License to Reside - Alex - Signed.pdf",
+             text: "LICENCE TO RESIDE. This agreement is made between the Landlord and the Licensee, Alex Morgan, "
+                 + "for the room at 12 Elm Street. The licence fee is 650 per month, payable in advance. Signed by both parties.",
+             expected: .newFolder, group: "housing"),
+        Item(name: "3_SQL_ERD_Exercise_1.pdf", text: "SQL exercise: draw the entity relationship diagram for a library database.",
+             expected: .existing("sql"), group: "sql"),
+        Item(name: "4_SQL_Commands_Exercise_3.pdf", text: "SQL commands exercise 3: INSERT, UPDATE and DELETE rows.",
+             expected: .existing("sql"), group: "sql"),
+        Item(name: "4_SQL_Commands_Exercise_4.docx", text: nil, expected: .existing("sql"), group: "sql"),
+        Item(name: "4_SQL_Commands_Exercise_4.pdf", text: "SQL commands exercise 4: GROUP BY and HAVING with aggregate functions.",
+             expected: .existing("sql"), group: "sql"),
+        Item(name: "5_SQL_Join Clauses_Exercise_5.pdf", text: "SQL exercise 5: INNER JOIN, LEFT JOIN and joining three tables.",
+             expected: .existing("sql"), group: "sql"),
+        Item(name: "10_Introduction to Python.pdf",
+             text: "Introduction to Python. Variables, lists, loops and functions. Your first Python program prints Hello World.",
+             expected: .newFolder, group: "python"),
+        Item(name: "Senior Data Analyst - Job Description.pdf",
+             text: "Job posting: Senior Data Analyst. Responsibilities include operational reporting "
+                 + "and stakeholder management. Apply by 30 June.",
+             expected: .newFolder, group: "job"),
+        Item(name: "Alex Morgan Lee - CV.pdf",
+             text: "Alex Morgan Lee. Curriculum Vitae. Experience: data analyst at Acme, 2021 to 2025. Skills: SQL, Python, Tableau. "
+                 + "Education: MSc Management.",
+             expected: .newFolder, group: "resume"),
+        Item(name: "Alex - Resume.pdf",
+             text: "Alex Lee, resume. Summary: analyst with four years of experience. Work history and education.",
+             expected: .newFolder, group: "resume"),
+        Item(name: "MNA1129_Individual_Assignment_Alex_Morgan_Lee.pdf",
+             text: "Dublin City University. MNA1129 Strategic Management. Individual assignment submitted by Alex Morgan Lee.",
+             expected: .existing("DCU"), group: "dcu"),
+        Item(name: "ALEX MORGAN LEE XDB2VJ 09JUN 0900 DUB.pdf",
+             text: "Boarding pass. Passenger LEE/ALEX MORGAN. Flight from Dublin to London, 9 June, 09:00. Booking reference XDB2VJ.",
+             expected: .newFolder, group: "travel"),
+        Item(name: "Alex Lee - TRL NDA.docx", text: nil, expected: .newFolder, group: "nda"),
+        Item(name: "Project Risk Register - Week 3.pdf",
+             text: "Week 3 assignment: build a risk register for the course project, with likelihood, impact and owner.",
+             expected: .existing("PROJECT MANAGEMENT FOUNDATIONS"), group: "pm"),
+    ]
+
+    static func build(in root: URL) throws {
+        let fileManager = FileManager.default
+        for (folder, files) in folders {
+            let url = root.appendingPathComponent(folder, isDirectory: true)
+            try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+            for (name, text) in files { try write(name: name, text: text, in: url) }
+        }
+        for item in items { try write(name: item.name, text: item.text, in: root) }
+    }
+
+    static func write(name: String, text: String?, in folder: URL) throws {
+        let url = folder.appendingPathComponent(name)
+        if name.hasSuffix(".pdf"), let text {
+            try writePDF(text: text, to: url)
+        } else {
+            try Data((text ?? "binary office file placeholder").utf8).write(to: url)
+        }
+    }
+
+    static func writePDF(text: String, to url: URL) throws {
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let context = CGContext(url as CFURL, mediaBox: &box, nil) else { throw CocoaError(.fileWriteUnknown) }
+        context.beginPDFPage(nil)
+        let frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(NSAttributedString(string: text)),
+                                             CFRange(location: 0, length: 0),
+                                             CGPath(rect: CGRect(x: 40, y: 40, width: 532, height: 712), transform: nil), nil)
+        CTFrameDraw(frame, context)
+        context.endPDFPage()
+        context.closePDF()
+    }
+
+    struct Score: CustomStringConvertible {
+        var correct = 0
+        var total = 0
+        var wrongButHigh = 0
+        /// Each topic lands in one folder, and no two topics share a folder.
+        var groupConsistent = true
+        var lines: [String] = []
+
+        var description: String {
+            (lines + ["", "correct \(correct)/\(total), wrong-but-high \(wrongButHigh), "
+                      + "topics consistent: \(groupConsistent)"]).joined(separator: "\n")
+        }
+    }
+
+    static func score(_ result: SuggestionResult) -> Score {
+        var score = Score()
+        var groupFolders: [String: Set<String>] = [:]
+        for item in items {
+            score.total += 1
+            guard let suggestion = result.suggestions.first(where: { $0.source.lastPathComponent == item.name }) else {
+                score.lines.append("✘ \(item.name): no suggestion")
+                continue
+            }
+            let isCorrect = switch item.expected {
+            case .existing(let folder): suggestion.folderName == folder
+            case .newFolder: suggestion.isNewFolder
+            }
+            if isCorrect { score.correct += 1 } else if suggestion.confidence == .high { score.wrongButHigh += 1 }
+            if let group = item.group { groupFolders[group, default: []].insert(suggestion.folderName) }
+            score.lines.append("\(isCorrect ? "✔" : "✘") \(item.name) → \(suggestion.folderName)"
+                               + "\(suggestion.isNewFolder ? " (new)" : "") [\(suggestion.confidence.rawValue)]")
+        }
+        let eachTopicOneFolder = groupFolders.values.allSatisfy { $0.count == 1 }
+        let folders = groupFolders.values.flatMap(\.self)
+        score.groupConsistent = eachTopicOneFolder && Set(folders).count == folders.count
+        return score
+    }
+}
+
+@Suite("Suggestion quality against the real on-device model", .serialized,
+       .enabled(if: ProcessInfo.processInfo.environment["LINDEN_LIVE_MODEL_TESTS"] == "1"
+                && AppleIntelligenceSuggester.availability == .available))
+struct SuggestionEvalTests {
+    @Test("Realistic Downloads folder", .timeLimit(.minutes(5)))
+    func downloads() async throws {
+        let tmp = try TempDir()
+        let root = tmp.url.resolvingSymlinksInPath().appendingPathComponent("Downloads", isDirectory: true)
+        try EvalFixture.build(in: root)
+        let clock = ContinuousClock()
+        let start = clock.now
+        let result = try await SuggestionEngine(suggester: AppleIntelligenceSuggester()).suggest(root: root, rules: [])
+        let score = EvalFixture.score(result)
+        print("\n=== Suggestion eval ===\n\(score)\ntook \(clock.now - start) for \(score.total) files\n")
+        // Quality bars. Baseline before the staged pipeline: 3-6/9 correct,
+        // series split across folders. "Introduction to Python" vs a folder of
+        // Python scripts is genuinely ambiguous and sometimes goes there.
+        #expect(score.groupConsistent)
+        #expect(score.wrongButHigh <= 1)
+        #expect(score.correct >= score.total - 1)
+    }
+}
