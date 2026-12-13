@@ -15,14 +15,17 @@ final class ScriptedSuggester: FolderSuggester, @unchecked Sendable {
     private let lock = NSLock()
     private let answer: @Sendable (FileSample, [FolderProfile]) throws -> FolderProposal
     private let confirmAnswer: (@Sendable (FileSample, FolderProfile) -> Bool)?
+    private let kindAnswer: (@Sendable (FileSample) -> DocumentKind?)?
     private var _asked: [FileSample] = []
     var asked: [FileSample] { lock.withLock { _asked } }
 
     /// `confirm` nil means this suggester can't double-check its answers.
     init(_ answer: @escaping @Sendable (FileSample, [FolderProfile]) throws -> FolderProposal,
-         confirm: (@Sendable (FileSample, FolderProfile) -> Bool)? = nil) {
+         confirm: (@Sendable (FileSample, FolderProfile) -> Bool)? = nil,
+         kind: (@Sendable (FileSample) -> DocumentKind?)? = nil) {
         self.answer = answer
         confirmAnswer = confirm
+        kindAnswer = kind
     }
 
     private func record(_ file: FileSample) {
@@ -33,7 +36,7 @@ final class ScriptedSuggester: FolderSuggester, @unchecked Sendable {
         record(file)
         let idea = try answer(file, folders)
         let match = folders.first { $0.name.compare(idea.folder, options: .caseInsensitive) == .orderedSame }
-        return FolderChoice(folder: match?.name, fileIs: idea.reason)
+        return FolderChoice(folder: match?.name, fileIs: idea.reason, kind: kindAnswer?(file))
     }
 
     func confirm(_ file: FileSample, belongsIn folder: FolderProfile) async throws -> Bool? {

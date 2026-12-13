@@ -157,15 +157,30 @@ case ("suggest", 3):
     // let the task finish, then exit from inside it.
     Task {
         do {
-            let result = try await SuggestionEngine(suggester: AppleIntelligenceSuggester()).suggest(root: root, rules: rules)
-            print("Suggestions for files no rule matches (nothing was changed)\n")
+            // Every unmatched file, in batches; the in-memory index keeps
+            // earlier answers so each file is asked about once.
+            let start = Date()
+            let engine = SuggestionEngine(suggester: AppleIntelligenceSuggester(), index: try SuggestionIndex.inMemory())
+            var result: SuggestionResult
+            var asked = 0
+            var reasons: [URL: String] = [:]   // the first real reason, not "failed earlier"
+            repeat {
+                result = try await engine.suggest(root: root, rules: rules)
+                asked += result.asked
+                for problem in result.problems where problem.message != SuggestionEngine.failedEarlier {
+                    reasons[problem.url] = reasons[problem.url] ?? problem.message
+                }
+                FileHandle.standardError.write(Data("asked about \(asked) groups so far…\n".utf8))
+            } while result.hasMore
+            print("Suggestions for files no rule matches (nothing was changed), "
+                  + "\(Int(Date().timeIntervalSince(start)))s for \(asked) model questions\n")
             for suggestion in result.suggestions {
                 let badge = suggestion.isNewFolder ? " (new folder)" : ""
                 print("  \(suggestion.source.lastPathComponent)  →  \(suggestion.folderName)\(badge)   "
                       + "[\(suggestion.confidence.rawValue)] \(suggestion.reason)")
             }
             for problem in result.problems {
-                print("  skip   \(problem.url.lastPathComponent)  (\(problem.message))")
+                print("  skip   \(problem.url.lastPathComponent)  (\(reasons[problem.url] ?? problem.message))")
             }
             print("\n\(result.suggestions.count) suggestions, \(result.problems.count) skipped")
         } catch {

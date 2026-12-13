@@ -105,6 +105,18 @@ struct SuggestionIndexTests {
         #expect(try index.answer(for: file, snapshot: snapshot, now: fixedNow.addingTimeInterval(8 * 86_400)) == nil)
     }
 
+    @Test("A file the model failed on is tried again after an hour, or when it changes")
+    func failure() throws {
+        try index.storeFailure(for: file, snapshot: snapshot, now: fixedNow)
+        #expect(try index.failedRecently(file, snapshot: snapshot, now: fixedNow.addingTimeInterval(59 * 60)))
+        #expect(try !index.failedRecently(file, snapshot: snapshot, now: fixedNow.addingTimeInterval(61 * 60)))
+        #expect(try !index.failedRecently(file, snapshot: FileSnapshot(device: 1, inode: 2, size: 99, modifiedNanoseconds: 4),
+                                          now: fixedNow))
+        #expect(try index.answer(for: file, snapshot: snapshot, now: fixedNow) == nil)
+        try index.store(answer, for: file, snapshot: snapshot, now: fixedNow)
+        #expect(try !index.failedRecently(file, snapshot: snapshot, now: fixedNow))
+    }
+
     @Test("Dismissed files stay dismissed until they change")
     func dismissal() throws {
         try index.dismiss(file, snapshot: snapshot)
@@ -221,6 +233,21 @@ struct IndexedSuggestionTests {
         try Data("a different lease, longer".utf8).write(to: file)
         let second = try await engine(housing).suggest(root: fixture.root, rules: [])
         #expect(first.asked == 1 && second.asked == 1)
+    }
+
+    @Test("Files the model fails on aren't asked again in the same run, so repeated runs end")
+    func failuresEndTheRun() async throws {
+        for name in ["alpha", "bravo", "charlie"] { try fixture.write("\(name).txt") }
+        let failing = ScriptedSuggester({ _, _ in throw ModelFailure() })
+        var runs = 0
+        var result: SuggestionResult
+        repeat {
+            result = try await engine(failing, limit: 2).suggest(root: fixture.root, rules: [])
+            runs += 1
+        } while result.hasMore && runs < 10
+        #expect(runs == 2)
+        #expect(failing.asked.count == 3)
+        #expect(result.asked == 1 && result.problems.count == 3)
     }
 
     @Test("The limit counts only files the model is asked about")

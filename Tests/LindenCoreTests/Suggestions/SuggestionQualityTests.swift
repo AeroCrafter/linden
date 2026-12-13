@@ -34,6 +34,23 @@ struct SeriesGrouperTests {
         #expect(groups(names).allSatisfy { $0.count == 1 })
     }
 
+    @Test("Names that are only numbers are never a series, except the same name in two formats")
+    func numbersOnly() {
+        let names = ["0000314873.docx", "0000316687.pdf", "1400406.png", "26252037.pdf", "12.jpg", "0000314873.pdf"]
+        #expect(groups(names) == [["0000314873.docx", "0000314873.pdf"], ["0000316687.pdf"], ["1400406.png"],
+                                  ["26252037.pdf"], ["12.jpg"]])
+    }
+
+    @Test("Phone photos and screenshots are never a series, except one shot in two formats")
+    func cameraNames() {
+        let names = ["IMG_0063.jpg", "IMG_0064.jpg", "IMG_7245.HEIC", "IMG_7245.jpg", "IMG_2876.mp4", "IMG_2876.srt",
+                     "PXL_20260101_101010.jpg", "PXL_20260102_090909.jpg",
+                     "Screenshot 2026-01-02 at 10.11.12.png", "Screenshot 2026-01-03 at 09.00.00.png"]
+        #expect(groups(names) == [["IMG_0063.jpg"], ["IMG_0064.jpg"], ["IMG_7245.HEIC", "IMG_7245.jpg"],
+                                  ["IMG_2876.mp4", "IMG_2876.srt"], ["PXL_20260101_101010.jpg"], ["PXL_20260102_090909.jpg"],
+                                  ["Screenshot 2026-01-02 at 10.11.12.png"], ["Screenshot 2026-01-03 at 09.00.00.png"]])
+    }
+
     @Test("The same document in two formats is one group")
     func formatTwins() {
         #expect(groups(["Assignment_Alex.docx", "Assignment_Alex.pdf"]).count == 1)
@@ -48,16 +65,19 @@ struct SeriesGrouperTests {
 
 @Suite("Folder name snapping: near-duplicates of existing folders")
 struct FolderSnapTests {
-    let existing = ["files_extraction", "sql", "PROJECT MANAGEMENT FOUNDATIONS", "agvance-deploy"]
+    let existing = ["files_extraction", "sql", "PROJECT MANAGEMENT FOUNDATIONS", "agvance-deploy", "corpStrat", "final",
+                    "python-experiments"]
 
     @Test("Variants of an existing name use the existing folder",
           arguments: [("files_extraction_new", "files_extraction"), ("Files Extraction", "files_extraction"),
-                      ("SQL", "sql"), ("Project Management Foundations", "PROJECT MANAGEMENT FOUNDATIONS")])
+                      ("SQL", "sql"), ("Project Management Foundations", "PROJECT MANAGEMENT FOUNDATIONS"),
+                      ("Corporate Strategy", "corpStrat"), ("Corporate Strategy & AI Integration", "corpStrat")])
     func snaps(proposed: String, expected: String) {
         #expect(SuggestionEngine.snap(proposed, to: existing) == expected)
     }
 
-    @Test("Genuinely new names are left alone", arguments: ["Housing", "Python", "Job Applications", "Deployments"])
+    @Test("Genuinely new names are left alone",
+          arguments: ["Housing", "Python", "Job Applications", "Deployments", "Final Year Project", "Python Basics", "Corporate"])
     func newNames(proposed: String) {
         #expect(SuggestionEngine.snap(proposed, to: existing) == nil)
     }
@@ -82,10 +102,40 @@ struct SuggestionConfidenceTests {
     func folderProfiles() async throws {
         try fixture.write("x.txt")
         let suggester = ScriptedSuggester { _, folders in
-            #expect(folders == [FolderProfile(name: "sql", sampleNames: ["1_SQL_Intro_Exercise_1.pdf"])])
+            #expect(folders.map(\.name) == ["sql"])
+            #expect(folders.first?.sampleNames == ["1_SQL_Intro_Exercise_1.pdf"])
             return FolderProposal(folder: "sql", confidence: .high, reason: "")
         }
         _ = try await SuggestionEngine(suggester: suggester).suggest(root: fixture.root, rules: [])
+    }
+
+    @Test("Folders with uninformative names are described by what's in their files")
+    func folderContents() async throws {
+        let dcu = fixture.root.appendingPathComponent("DCU")
+        try FileManager.default.createDirectory(at: dcu, withIntermediateDirectories: false)
+        try fixture.write("1.txt", "Dublin City University student card", in: dcu)
+        try fixture.write("2.txt", String(repeating: "Semester timetable ", count: 50), in: dcu)
+        try fixture.write("x.txt")
+        let suggester = ScriptedSuggester { _, folders in
+            let profile = folders.first { $0.name == "DCU" }
+            #expect(profile?.contentHints.first == "Dublin City University student card")
+            #expect(profile?.contentHints.count == 2)
+            #expect(profile?.contentHints.allSatisfy { $0.count <= SuggestionEngine.hintLength } == true)
+            return FolderProposal(folder: "DCU", confidence: .high, reason: "")
+        }
+        _ = try await suggest(with: suggester)
+        #expect(!suggester.asked.isEmpty)
+    }
+
+    @Test("Reading a file twice uses the in-memory cache, and a changed file is read again")
+    func contentCache() async throws {
+        let cache = ContentCache()
+        let file = try fixture.write("a.txt", "first")
+        let info = try FileInfo.read(file)
+        #expect(await cache.read(info) == "first")
+        try Data("second".utf8).write(to: file)
+        #expect(await cache.read(info) == "first")             // same snapshot: cached
+        #expect(await cache.read(try FileInfo.read(file)) == "second")
     }
 
     @Test("A series is asked about once and lands in one folder")
@@ -157,6 +207,79 @@ struct SuggestionConfidenceTests {
         #expect(result.suggestions.map(\.folderName) == ["Resumes", "Resumes"])
         #expect(result.suggestions.map(\.isNewFolder) == [true, true])
         #expect(result.suggestions.map(\.confidence) == [.medium, .medium])
+    }
+
+    @Test("Files of the same personal kind, such as CVs, go to the folder the first one got")
+    func sameKindTogether() async throws {
+        try FileManager.default.createDirectory(at: fixture.root.appendingPathComponent("Interview"), withIntermediateDirectories: false)
+        for name in ["alpha-cv.txt", "bravo-resume.txt", "charlie.txt"] { try fixture.write(name) }
+        let proposals = Counter()
+        let suggester = ScriptedSuggester({ _, _ in
+            proposals.append(1)
+            return FolderProposal(folder: "Folder \(proposals.values.count)", confidence: .medium, reason: "")
+        }, confirm: { _, _ in true }, kind: { file in file.name == "charlie.txt" ? .lectureMaterial : .resume })
+        let result = try await SuggestionEngine(suggester: suggester).suggest(root: fixture.root, rules: [])
+        let byName = Dictionary(uniqueKeysWithValues: result.suggestions.map { ($0.source.lastPathComponent, $0) })
+        let cvs = try [#require(byName["alpha-cv.txt"]), #require(byName["bravo-resume.txt"])]
+        #expect(cvs[0].folderName == cvs[1].folderName)
+        #expect(cvs.contains { $0.reason.contains("Like the other CV") })
+        #expect(try #require(byName["charlie.txt"]).folderName != cvs[0].folderName)   // other kinds decide on their own
+    }
+
+    @Test("Folders invented earlier in a run aren't matched as mentions")
+    func mentionsOnlyRealFolders() async throws {
+        try fixture.write("aaa.txt", "Studied Business Analytics")
+        try fixture.write("zzz.txt", "Studied Business Analytics")
+        let suggester = ScriptedSuggester({ _, _ in FolderProposal(folder: "Business Analytics", confidence: .medium, reason: "") },
+                                          confirm: { _, _ in true })
+        let result = try await SuggestionEngine(suggester: suggester).suggest(root: fixture.root, rules: [])
+        #expect(result.suggestions.allSatisfy { !$0.reason.contains("mentions") })
+    }
+
+    @Test("A file whose name names exactly one folder is checked against that folder first")
+    func mentionedFolder() async throws {
+        let dcu = fixture.root.appendingPathComponent("DCU")
+        try FileManager.default.createDirectory(at: dcu, withIntermediateDirectories: false)
+        try fixture.write("DCU_leaver_form.txt", "Staff leaver form. Return to Human Resources before your last day.")
+        let suggester = ScriptedSuggester({ _, _ in FolderProposal(folder: "Job Applications", confidence: .medium, reason: "") },
+                                          confirm: { _, folder in folder.name == "DCU" })
+        let suggestion = try #require(try await suggest(with: suggester))
+        #expect(suggestion.folderName == "DCU" && suggestion.confidence == .high)
+        #expect(suggestion.reason.contains("mentions DCU"))
+        #expect(suggester.asked.isEmpty)
+    }
+
+    @Test("Any folder named in the file name counts; in the text, only distinctive names written the same way")
+    func mentionRules() {
+        let folders = ["DCU", "sql", "final", "research", "BAA1112", "Tax", "Business Analytics"]
+            .map { FolderProfile(name: $0, sampleNames: []) }
+        func mentioned(_ name: String, _ text: String = "") -> String? {
+            SuggestionEngine.mentionedFolder(name: name, text: text, among: folders)?.name
+        }
+        #expect(mentioned("SQL_assignment.ipynb") == "sql")
+        #expect(mentioned("dcu_leaver_form.pdf") == "DCU")
+        #expect(mentioned("leaver_form.pdf", "Return to DCU HR") == "DCU")
+        #expect(mentioned("grades.xlsx", "Module BAA1112 results") == "BAA1112")
+        // Ordinary words in the text say nothing about where a file belongs.
+        #expect(mentioned("Resume.pdf", "Skills: SQL, Python. Research assistant, final year") == nil)
+        #expect(mentioned("Resume.pdf", "Skills: SQL, Python. Studied at DCU") == "DCU")
+        #expect(mentioned("notes.txt", "the dcu bus") == nil)
+        #expect(mentioned("Resume.pdf", "MSc in Business Analytics") == nil)   // a title-case name is not a code
+        #expect(mentioned("notes.txt", "the DCUX project, syntax") == nil)
+        #expect(mentioned("notes.txt", "DCU and BAA1112") == nil)
+        #expect(mentioned("sql_vs_tax.txt", "DCU") == nil)
+        #expect(mentioned("", "") == nil)
+    }
+
+    @Test("A mention found only in the text is at most medium")
+    func textMentionIsMedium() async throws {
+        let dcu = fixture.root.appendingPathComponent("DCU")
+        try FileManager.default.createDirectory(at: dcu, withIntermediateDirectories: false)
+        try fixture.write("form.txt", "Staff leaver form. Return to DCU Human Resources before your last day.")
+        let suggester = ScriptedSuggester({ _, _ in FolderProposal(folder: "Job Applications", confidence: .medium, reason: "") },
+                                          confirm: { _, folder in folder.name == "DCU" })
+        let suggestion = try #require(try await suggest(with: suggester))
+        #expect(suggestion.folderName == "DCU" && suggestion.confidence == .medium)
     }
 
     @Test("A near-duplicate new name goes to the existing folder")

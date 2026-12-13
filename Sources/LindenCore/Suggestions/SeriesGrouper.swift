@@ -14,6 +14,10 @@ import Foundation
 ///   "5_SQL_Join Clauses_Exercise_5").
 enum SeriesGrouper {
     private static let stopWords: Set<String> = ["a", "an", "and", "the", "of", "to", "for", "in", "on", "with", "copy"]
+    private static let cameraWords: Set<String> = [
+        "img", "dsc", "dscn", "dscf", "pxl", "mvimg", "vid", "mov", "image", "photo", "pic", "screenshot", "screen", "shot",
+        "recording", "scan", "at", "pm", "am", "whatsapp", "signal", "telegram", "snapchat", "edited", "e",
+    ]
 
     /// The name as tokens: lowercased words, every number as "#", without
     /// the extension, backup stamps, or filler words.
@@ -39,7 +43,13 @@ enum SeriesGrouper {
             }
         }
         flush()
-        return tokens.filter { !stopWords.contains($0) }
+        let words = tokens.filter { !stopWords.contains($0) }
+        // A name with no words ("0000314873", "12"), or only a camera's or
+        // screenshot's words ("IMG_0063", "Screenshot … at …"), says
+        // nothing about a series: shots in a row are of different things.
+        // Only the very same name (in another format) matches it.
+        let meaningful = words.filter { $0 != "#" && !cameraWords.contains($0) }
+        return meaningful.isEmpty ? ["=" + base.lowercased()] : words
     }
 
     static func related(_ first: [String], _ second: [String]) -> Bool {

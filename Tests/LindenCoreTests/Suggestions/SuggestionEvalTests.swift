@@ -35,9 +35,7 @@ enum EvalFixture {
                              "requirements.txt": "pandas==2.2\nopenpyxl==3.1"],
         "sql": ["1_SQL_Intro_Exercise_1.pdf": "SQL exercise 1: SELECT statements on the Customers table.",
                 "2_SQL_Select_Exercise_2.pdf": "SQL exercise 2: WHERE, ORDER BY and LIMIT."],
-        "DCU": ["MNA1101_Week2_Lecture_Slides.pdf": "Dublin City University. MNA1101 week 2 lecture: organisational behaviour.",
-                "Student_Handbook_2026.pdf": "DCU student handbook: registration, exams, and academic integrity.",
-                "Timetable_Semester1.pdf": "Semester 1 timetable for MSc Management modules."],
+        "DCU": ["1.png": "Dublin City University", "2.png": "DCU Student Card", "3.png": "Semester 1 Timetable"],
         "PROJECT MANAGEMENT FOUNDATIONS": [
             "Week1_Project_Charter.pdf": "Project charter template: scope, stakeholders, milestones.",
             "Stakeholder_Register.xlsx": nil,
@@ -79,6 +77,14 @@ enum EvalFixture {
              text: "Boarding pass. Passenger LEE/ALEX MORGAN. Flight from Dublin to London, 9 June, 09:00. Booking reference XDB2VJ.",
              expected: .newFolder, group: "travel"),
         Item(name: "Alex Lee - TRL NDA.docx", text: nil, expected: .newFolder, group: "nda"),
+        Item(name: "0000314873.pdf",
+             text: "Job description: Business Analyst. Gather requirements, write user stories, work with stakeholders.",
+             expected: .newFolder, group: "job"),
+        Item(name: "leaver_form.pdf",
+             text: "Staff and student leaver form. Please return your ID card and complete this form with DCU Registry "
+                 + "before your final day.",
+             expected: .existing("DCU"), group: "dcu"),
+        Item(name: "IMG_2041.png", text: "Boarding Pass Dublin to London", expected: .newFolder, group: "travel"),
         Item(name: "Project Risk Register - Week 3.pdf",
              text: "Week 3 assignment: build a risk register for the course project, with likelihood, impact and owner.",
              expected: .existing("PROJECT MANAGEMENT FOUNDATIONS"), group: "pm"),
@@ -92,18 +98,15 @@ enum EvalFixture {
             for (name, text) in files { try write(name: name, text: text, in: url) }
         }
         for item in items { try write(name: item.name, text: item.text, in: root) }
-        // Downloaded from the university's site, as a browser records it.
-        let dcu = root.appendingPathComponent("DCU")
-        for name in ["MNA1101_Week2_Lecture_Slides.pdf", "Student_Handbook_2026.pdf", "Timetable_Semester1.pdf"] {
-            try setWhereFroms(dcu.appendingPathComponent(name), ["https://loop.dcu.ie/pluginfile.php/\(name)"])
-        }
-        try setWhereFroms(root.appendingPathComponent("MNA1129_Individual_Assignment_Alex_Morgan_Lee.pdf"),
-                          ["https://loop.dcu.ie/mod/assign/MNA1129.pdf"])
+        // Like the real folder: DCU holds screenshots with no download record,
+        // so the site signal can't help and the files' contents must.
     }
 
     static func write(name: String, text: String?, in folder: URL) throws {
         let url = folder.appendingPathComponent(name)
-        if name.hasSuffix(".pdf"), let text {
+        if name.hasSuffix(".png"), let text {
+            try writePNG(try textImage(text), to: url)
+        } else if name.hasSuffix(".pdf"), let text {
             try writePDF(text: text, to: url)
         } else {
             try Data((text ?? "binary office file placeholder").utf8).write(to: url)

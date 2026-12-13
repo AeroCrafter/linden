@@ -31,6 +31,8 @@ public struct CachedAnswer: Sendable, Equatable {
 public final class SuggestionIndex: @unchecked Sendable {
     /// Answers older than this are asked again, so they keep up with new folders.
     static let maxAge: TimeInterval = 7 * 86_400
+    /// A file the model failed on is tried again after this, or when it changes.
+    static let failureRetry: TimeInterval = 3_600
     private static let currentSchemaVersion = 1
     private let lock = NSLock()
     private let database: SQLiteDatabase
@@ -115,6 +117,28 @@ public final class SuggestionIndex: @unchecked Sendable {
                     .text(answer.folderName), .integer(answer.isNewFolder ? 1 : 0), .text(answer.confidence.rawValue),
                     .text(String(answer.reason.prefix(300))), .real(now.timeIntervalSinceReferenceDate),
                 ])
+        }
+    }
+
+    /// Remembers that the model gave no usable answer for the file, so runs
+    /// move on instead of asking about it again and again.
+    public func storeFailure(for url: URL, snapshot: FileSnapshot, now: Date = Date()) throws {
+        try lock.withLock {
+            try database.execute("""
+                INSERT OR REPLACE INTO answers (path, parent, device, inode, size, modified_ns, stored, dismissed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """, [.text(url.path), .text(Self.folderKey(url.deletingLastPathComponent()))] + snapshotValues(snapshot)
+                    + [.real(now.timeIntervalSinceReferenceDate)])
+        }
+    }
+
+    public func failedRecently(_ url: URL, snapshot: FileSnapshot, now: Date = Date()) throws -> Bool {
+        try lock.withLock {
+            try !database.query("""
+                SELECT 1 FROM answers
+                WHERE path = ? AND \(Self.matchesSnapshot) AND dismissed = 0 AND folder IS NULL AND stored >= ?
+                """, [.text(url.path)] + snapshotValues(snapshot)
+                    + [.real(now.addingTimeInterval(-Self.failureRetry).timeIntervalSinceReferenceDate)]).isEmpty
         }
     }
 

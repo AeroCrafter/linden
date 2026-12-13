@@ -40,6 +40,8 @@ public final class LindenModel {
     @ObservationIgnored private let suggestionIndex: SuggestionIndex?
     @ObservationIgnored private let preparationDelay: Duration
     @ObservationIgnored private var preparation: [WatchedFolder.ID: Task<Void, Never>] = [:]
+    /// What files say, kept in memory for the session (never written to disk).
+    @ObservationIgnored private let contentCache = ContentCache()
 
     /// With a `suggestionIndex`, suggestions are prepared in the background
     /// `preparationDelay` after a watched folder stops changing, and Find
@@ -279,7 +281,7 @@ public final class LindenModel {
     /// partial results into what's shown so the list doesn't flicker.
     private func runSuggestions(in folderID: WatchedFolder.ID) async {
         guard let suggester, let folder = folders.first(where: { $0.id == folderID }) else { return }
-        let engine = SuggestionEngine(suggester: suggester, index: suggestionIndex)
+        let engine = SuggestionEngine(suggester: suggester, index: suggestionIndex, contentCache: contentCache)
         do {
             var result: SuggestionResult
             repeat {
@@ -293,13 +295,6 @@ public final class LindenModel {
         } catch {
             lastError = "Couldn't look for suggestions: \(error.localizedDescription)"
         }
-    }
-
-    private func showPartial(_ partial: SuggestionResult, in folderID: WatchedFolder.ID) {
-        let sources = Set(partial.suggestions.map(\.source))
-        var shown = partial
-        shown.suggestions += (suggestionResults[folderID]?.suggestions ?? []).filter { !sources.contains($0.source) }
-        suggestionResults[folderID] = shown
     }
 
     /// Moves the approved files through the normal runner (every safety
@@ -333,5 +328,15 @@ public final class LindenModel {
         } catch {
             lastError = "Couldn't read history: \(error)"
         }
+    }
+}
+
+extension LindenModel {
+    /// Shows new answers at once, keeping earlier ones for files not yet re-answered.
+    fileprivate func showPartial(_ partial: SuggestionResult, in folderID: WatchedFolder.ID) {
+        let sources = Set(partial.suggestions.map(\.source))
+        var shown = partial
+        shown.suggestions += (suggestionResults[folderID]?.suggestions ?? []).filter { !sources.contains($0.source) }
+        suggestionResults[folderID] = shown
     }
 }

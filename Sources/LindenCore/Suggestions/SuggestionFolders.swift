@@ -57,6 +57,61 @@ extension SuggestionEngine {
         return best.0
     }
 
+    /// Characters of each folder content preview.
+    static let hintLength = 120
+
+    /// Adds previews of the first three readable files in each folder.
+    func withContentHints(_ profiles: [FolderProfile], root: URL) async -> [FolderProfile] {
+        var result: [FolderProfile] = []
+        for profile in profiles {
+            let folder = root.appendingPathComponent(profile.name, isDirectory: true)
+            let files = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+                .filter { !$0.hasPrefix(".") }
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                .prefix(12)
+                .compactMap { try? FileInfo.read(folder.appendingPathComponent($0)) }
+                .filter { $0.type == .regularFile }
+            var hints: [String] = []
+            for info in files where hints.count < 3 {
+                guard let text = await contentCache.read(info) else { continue }
+                let flat = text.replacingOccurrences(of: "\n", with: " ")
+                hints.append(String(flat.prefix(Self.hintLength)).trimmingCharacters(in: .whitespaces))
+            }
+            result.append(FolderProfile(name: profile.name, sampleNames: profile.sampleNames, sites: profile.sites,
+                                        contentHints: hints))
+        }
+        return result
+    }
+
+    /// The one folder a file names. Any folder in the file name counts
+    /// (any case, as a whole word, three characters or more); in the file's
+    /// text only distinctive names count, written the same way, such as
+    /// "DCU" or "BAA1112": ordinary words like "sql" or "research" in a CV say
+    /// nothing about where it belongs. Nil if none or several are named.
+    static func mentionedFolder(name: String, text: String, among profiles: [FolderProfile]) -> FolderProfile? {
+        mention(name: name, text: text, among: profiles)?.folder
+    }
+
+    static func mention(name: String, text: String, among profiles: [FolderProfile]) -> (folder: FolderProfile, inName: Bool)? {
+        let inName = profiles.filter { $0.name.count >= 3 && contains(name, word: $0.name, ignoringCase: true) }
+        if !inName.isEmpty { return inName.count == 1 ? (inName[0], true) : nil }
+        let inText = profiles.filter { isDistinctive($0.name) && contains(text, word: $0.name, ignoringCase: false) }
+        return inText.count == 1 ? (inText[0], false) : nil
+    }
+
+    private static func contains(_ text: String, word: String, ignoringCase: Bool) -> Bool {
+        let pattern = "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: word) + "(?![\\p{L}\\p{N}])"
+        return text.range(of: pattern, options: ignoringCase ? [.regularExpression, .caseInsensitive] : .regularExpression) != nil
+    }
+
+    /// A code or acronym: it has a digit ("BAA1112") or a word in capitals
+    /// ("DCU"), not just title case ("Business Analytics").
+    private static func isDistinctive(_ name: String) -> Bool {
+        guard name.count >= 3 else { return false }
+        if name.contains(where: \.isNumber) { return true }
+        return name.split { !$0.isLetter }.contains { word in word.count >= 2 && word.allSatisfy(\.isUppercase) }
+    }
+
     /// The existing folder a proposed name is a near-duplicate of, such as
     /// "files_extraction_new" or "Files Extraction" for "files_extraction".
     static func snap(_ proposed: String, to existing: [String]) -> String? {
@@ -69,8 +124,46 @@ extension SuggestionEngine {
             guard min(current.count, candidate.count) >= 3 else { return current == candidate }
             if current == candidate { return true }
             let (short, long) = current.count < candidate.count ? (current, candidate) : (candidate, current)
-            return long.hasPrefix(short) && long.count - short.count <= 4
+            return (long.hasPrefix(short) && long.count - short.count <= 4) || abbreviates(name, proposed)
         }
+    }
+
+    /// "corpStrat" for "Corporate Strategy" or "Corporate Strategy & AI
+    /// Integration": each word of the existing name (two or more, three
+    /// letters or more) starts the proposal's word in the same place.
+    private static func abbreviates(_ existing: String, _ proposed: String) -> Bool {
+        let short = nameWords(existing)
+        let long = nameWords(proposed)
+        guard short.count >= 2, long.count >= short.count, short.allSatisfy({ $0.count >= 3 }) else { return false }
+        return zip(short, long).allSatisfy { $1.hasPrefix($0) }
+    }
+
+    /// Lowercased words, also split where a lowercase letter meets a capital.
+    private static func nameWords(_ name: String) -> [String] {
+        name.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression)
+            .lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    /// The folder most files from the same site are in, if the check agrees
+    /// (or can't check, then medium). Nil if there's no clear folder.
+    func siteDecision(_ sample: FileSample, profiles: [FolderProfile]) async -> Decision? {
+        guard let site = sample.source, let voted = Self.siteVote(site, among: profiles) else { return nil }
+        let reason = "Downloaded from \(site), like \(voted.sites[site] ?? 0) files already in \(voted.name)."
+        switch try? await suggester.confirm(sample, belongsIn: voted) {
+        case true?: return Decision(folderName: voted.name, isNew: false, confidence: .high, reason: reason)
+        case nil: return Decision(folderName: voted.name, isNew: false, confidence: .medium, reason: reason)
+        case false?: return nil
+        }
+    }
+
+    /// The folder the file names in its name or text, if the check agrees.
+    func mentionDecision(_ sample: FileSample, profiles: [FolderProfile]) async -> Decision? {
+        guard let (named, inName) = Self.mention(name: sample.name, text: sample.excerpt ?? "", among: profiles) else { return nil }
+        let confirmed = (try? await suggester.confirm(sample, belongsIn: named)) ?? nil
+        guard confirmed == true else { return nil }
+        // A name in the text alone (a university on a CV) is weaker than one in the file name.
+        return Decision(folderName: named.name, isNew: false, confidence: inName ? .high : .medium,
+                        reason: "The file\(inName ? " name" : "") mentions \(named.name), and Linden's check agrees it belongs there.")
     }
 
     /// Folders on disk, plus new folders suggested earlier (this run or a
@@ -78,15 +171,30 @@ extension SuggestionEngine {
     struct RunFolders {
         var profiles: [FolderProfile]
         var proposedNew: Set<String>
+        /// Where the first file of each personal kind (CV, invoice…) went.
+        var kindFolders: [DocumentKind: String] = [:]
+
+        /// Folders that exist, not ones suggested earlier.
+        var onDisk: [FolderProfile] { profiles.filter { !proposedNew.contains($0.name) } }
+
+        /// The folder an earlier file of this personal kind got, if any.
+        func sameKind(as kind: DocumentKind?) -> Decision? {
+            guard let kind, kind.keepsTogether, let folder = kindFolders[kind] else { return nil }
+            return Decision(folderName: folder, isNew: proposedNew.contains(folder), confidence: .medium,
+                            reason: "Like the other \(kind.rawValue) files, which Linden suggested for \(folder).", kind: kind)
+        }
 
         /// A folder proposed earlier is still new, so at most medium.
         func adjust(_ decision: Decision) -> Decision {
             guard proposedNew.contains(decision.folderName) else { return decision }
             return Decision(folderName: decision.folderName, isNew: true, confidence: min(decision.confidence, .medium),
-                            reason: decision.reason, fresh: decision.fresh)
+                            reason: decision.reason, fresh: decision.fresh, kind: decision.kind)
         }
 
         mutating func remember(_ decision: Decision, files names: [String]) {
+            if let kind = decision.kind, kind.keepsTogether, kindFolders[kind] == nil {
+                kindFolders[kind] = decision.folderName
+            }
             guard decision.isNew else { return }
             if let index = profiles.firstIndex(where: { $0.name == decision.folderName }) {
                 guard proposedNew.contains(decision.folderName) else { return }

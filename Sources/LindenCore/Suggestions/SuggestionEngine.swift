@@ -28,6 +28,10 @@ public struct FileSample: Sendable, Equatable {
         self.relatedNames = relatedNames
         self.source = source
     }
+
+    func replacingExcerpt(_ excerpt: String?) -> FileSample {
+        FileSample(name: name, kind: kind, size: size, created: created, excerpt: excerpt, relatedNames: relatedNames, source: source)
+    }
 }
 
 /// An existing folder as the model sees it: its name and a few of the
@@ -38,11 +42,15 @@ public struct FolderProfile: Sendable, Equatable {
     public let sampleNames: [String]
     /// How many files inside came from each download site.
     public let sites: [String: Int]
+    /// The opening words of up to three files inside (untrusted file text,
+    /// kept in memory only), so a folder of "1.png, 2.png" still has a topic.
+    public let contentHints: [String]
 
-    public init(name: String, sampleNames: [String], sites: [String: Int] = [:]) {
+    public init(name: String, sampleNames: [String], sites: [String: Int] = [:], contentHints: [String] = []) {
         self.name = name
         self.sampleNames = sampleNames
         self.sites = sites
+        self.contentHints = contentHints
     }
 }
 
@@ -73,10 +81,13 @@ public struct FolderChoice: Sendable, Equatable {
     public let folder: String?
     /// A few words on what the file is, used to explain the suggestion.
     public let fileIs: String
+    /// The kind of document, from a fixed list, if the suggester says.
+    public let kind: DocumentKind?
 
-    public init(folder: String?, fileIs: String) {
+    public init(folder: String?, fileIs: String, kind: DocumentKind? = nil) {
         self.folder = folder
         self.fileIs = fileIs
+        self.kind = kind
     }
 }
 
@@ -137,13 +148,19 @@ public struct SuggestionEngine: Sendable {
     /// Most groups of files the model is asked about per run (remembered
     /// answers don't count); the on-device model takes a second or two each.
     public let limit: Int
+    /// Most existing folders offered to the model for one file (see `FolderShortlist`).
+    public static let shortlistSize = 8
     /// Remembered answers and dismissals; nil asks the model every time.
     public let index: SuggestionIndex?
+    /// What files say, in memory, so folders aren't re-read every run.
+    public let contentCache: ContentCache
 
-    public init(suggester: any FolderSuggester, limit: Int = 25, index: SuggestionIndex? = nil) {
+    public init(suggester: any FolderSuggester, limit: Int = 25, index: SuggestionIndex? = nil,
+                contentCache: ContentCache = ContentCache()) {
         self.suggester = suggester
         self.limit = limit
         self.index = index
+        self.contentCache = contentCache
     }
 
     /// Newest files first. `progress` gets the results so far after each
@@ -152,7 +169,7 @@ public struct SuggestionEngine: Sendable {
                         progress: (@Sendable (SuggestionResult) async -> Void)? = nil) async throws -> SuggestionResult {
         let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
         let unmatched = try Self.unmatchedFiles(root: resolvedRoot, rules: rules, now: now)
-        let onDisk = try Self.existingFolders(in: resolvedRoot)
+        let onDisk = await withContentHints(try Self.existingFolders(in: resolvedRoot), root: resolvedRoot)
         let remembered = ((try? index?.newFolders(in: resolvedRoot)) ?? []).filter { new in !onDisk.contains { $0.name == new.name } }
         var folders = RunFolders(profiles: onDisk + remembered, proposedNew: Set(remembered.map(\.name)))
 
@@ -162,6 +179,10 @@ public struct SuggestionEngine: Sendable {
             let members = undismissed(group)
             guard !members.isEmpty else { continue }
             var decision = cachedDecision(for: members)
+            if decision == nil, failedRecently(members) {
+                result.problems += members.map { SuggestionProblem(url: $0.url, message: Self.failedEarlier) }
+                continue
+            }
             let needsModel = decision == nil
             if needsModel {
                 guard result.asked < limit else {
@@ -173,18 +194,18 @@ public struct SuggestionEngine: Sendable {
             }
             do {
                 if needsModel {
-                    decision = try await decide(sample(for: members), profiles: folders.profiles)
+                    decision = try await decide(await sample(for: members), folders: folders)
                 }
                 guard let decided = decision else { continue }
                 let adjusted = folders.adjust(decided)
                 try add(adjusted, for: members, root: resolvedRoot, claimed: &claimed, to: &result)
                 remember(adjusted, for: members)
                 folders.remember(adjusted, files: members.map(\.name))
-            } catch let error as ModelError {
-                let message = "The model couldn't suggest a folder: \(error.underlying)"
-                result.problems += members.map { SuggestionProblem(url: $0.url, message: message) }
             } catch {
-                result.problems += members.map { SuggestionProblem(url: $0.url, message: "Ignored an unusable suggestion: \(error)") }
+                let message = (error as? ModelError).map { "The model couldn't suggest a folder: \($0.underlying)" }
+                    ?? "Ignored an unusable suggestion: \(error)"
+                result.problems += members.map { SuggestionProblem(url: $0.url, message: message) }
+                rememberFailure(for: members)
             }
             if needsModel, let progress { await progress(result) }
         }
@@ -208,8 +229,10 @@ public struct SuggestionEngine: Sendable {
         }.map(\.element)
     }
 
-    private func sample(for group: [FileInfo]) -> FileSample {
-        let excerpts = group.map { ContentExtractor.excerpt(of: $0.url) }
+    private func sample(for group: [FileInfo]) async -> FileSample {
+        var excerpts: [String?] = []
+        for info in group.prefix(4) { excerpts.append(await contentCache.read(info)) }
+        excerpts += Array(repeating: nil, count: group.count - excerpts.count)
         let lead = excerpts.firstIndex { $0 != nil } ?? 0
         return FileSample(name: group[lead].name, kind: FileKind(for: group[lead]), size: group[lead].size,
                           created: group[lead].created, excerpt: excerpts[lead],
@@ -224,6 +247,23 @@ public struct SuggestionEngine: Sendable {
         guard let first = answers.first ?? nil, answers.allSatisfy({ $0 == first }),
               let name = try? FolderName.validate(first.folderName) else { return nil }
         return Decision(folderName: name, isNew: first.isNewFolder, confidence: first.confidence, reason: first.reason, fresh: false)
+    }
+
+    public static let failedEarlier = "No usable suggestion earlier; Linden will try again in an hour or when the file changes."
+
+    private func failedRecently(_ group: [FileInfo]) -> Bool {
+        guard let index else { return false }
+        return group.allSatisfy { info in
+            info.snapshot.map { (try? index.failedRecently(info.url, snapshot: $0)) ?? false } ?? false
+        }
+    }
+
+    private func rememberFailure(for group: [FileInfo]) {
+        guard let index else { return }
+        for info in group {
+            guard let snapshot = info.snapshot else { continue }
+            try? index.storeFailure(for: info.url, snapshot: snapshot)
+        }
     }
 
     private func remember(_ decision: Decision, for group: [FileInfo]) {
@@ -269,6 +309,8 @@ public struct SuggestionEngine: Sendable {
         let reason: String
         /// From the model in this run, rather than remembered.
         var fresh = true
+        /// The kind the model saw, so later files of that kind can follow.
+        var kind: DocumentKind?
     }
 
     /// Asks in steps and works out Linden's own confidence; the model's
@@ -280,24 +322,35 @@ public struct SuggestionEngine: Sendable {
     /// - Pick rejected by the check: ask for a new folder instead. If that
     ///   still lands on the rejected folder, low, and the reason says so.
     /// - New folder: at most medium, since nothing corroborates it.
-    private func decide(_ sample: FileSample, profiles: [FolderProfile]) async throws -> Decision {
-        if let decision = await siteDecision(sample, profiles: profiles) { return decision }
+    private func decide(_ sample: FileSample, folders: RunFolders) async throws -> Decision {
+        // Shortcuts only for real folders, not ones invented earlier in the run.
+        if let decision = await siteDecision(sample, profiles: folders.onDisk) { return decision }
+        if let decision = await mentionDecision(sample, profiles: folders.onDisk) { return decision }
         var rejected: String?
-        if !profiles.isEmpty {
-            let choice = try await asking { try await suggester.chooseExisting(for: sample, among: profiles) }
-            if let picked = choice.folder, let profile = profiles.first(where: { $0.name == picked }) {
+        var kind: DocumentKind?
+        let shortlist = FolderShortlist.rank(sample, among: folders.profiles, limit: Self.shortlistSize)
+        if !shortlist.isEmpty {
+            let choice = try await asking { try await suggester.chooseExisting(for: sample, among: shortlist) }
+            kind = choice.kind
+            if let decision = folders.sameKind(as: choice.kind) { return decision }
+            if let picked = choice.folder, let profile = shortlist.first(where: { $0.name == picked }) {
                 let reason = Self.sentence(choice.fileIs) + " Similar files are already in \(picked)."
                 switch try? await suggester.confirm(sample, belongsIn: profile) {
-                case true?: return Decision(folderName: picked, isNew: false, confidence: .high, reason: reason)
-                case nil: return Decision(folderName: picked, isNew: false, confidence: .medium, reason: reason)
+                case true?: return Decision(folderName: picked, isNew: false, confidence: .high, reason: reason, kind: kind)
+                case nil: return Decision(folderName: picked, isNew: false, confidence: .medium, reason: reason, kind: kind)
                 case false?: rejected = picked
                 }
             }
         }
+        var decision = try await newFolderDecision(sample, shortlist: shortlist, names: folders.profiles.map(\.name), rejected: rejected)
+        decision.kind = kind
+        return decision
+    }
 
-        let proposal = try await asking { try await suggester.proposeNewFolder(for: sample, existingFolders: profiles) }
+    private func newFolderDecision(_ sample: FileSample, shortlist: [FolderProfile], names: [String],
+                                   rejected: String?) async throws -> Decision {
+        let proposal = try await asking { try await suggester.proposeNewFolder(for: sample, existingFolders: shortlist) }
         let name = try FolderName.validate(proposal.folder)
-        let names = profiles.map(\.name)
         let reason = String(proposal.reason.prefix(300))
         let existing = names.first { $0.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
             ?? Self.snap(name, to: names)
@@ -309,18 +362,6 @@ public struct SuggestionEngine: Sendable {
                             reason: "Linden's check doubts this folder fits. " + reason)
         }
         return Decision(folderName: existing, isNew: false, confidence: min(proposal.confidence, .medium), reason: reason)
-    }
-
-    /// The folder most files from the same site are in, if the check agrees
-    /// (or can't check, then medium). Nil if there's no clear folder.
-    private func siteDecision(_ sample: FileSample, profiles: [FolderProfile]) async -> Decision? {
-        guard let site = sample.source, let voted = Self.siteVote(site, among: profiles) else { return nil }
-        let reason = "Downloaded from \(site), like \(voted.sites[site] ?? 0) files already in \(voted.name)."
-        switch try? await suggester.confirm(sample, belongsIn: voted) {
-        case true?: return Decision(folderName: voted.name, isNew: false, confidence: .high, reason: reason)
-        case nil: return Decision(folderName: voted.name, isNew: false, confidence: .medium, reason: reason)
-        case false?: return nil
-        }
     }
 
     private func asking<T>(_ question: () async throws -> T) async throws -> T {

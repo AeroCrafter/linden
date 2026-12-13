@@ -21,6 +21,35 @@ struct AppleIntelligenceSuggesterTests {
         #expect(prompt.hasSuffix("\n⟧"))
     }
 
+    @Test("A question that would be too long for the model is trimmed to fit: previews, then folders, then the excerpt")
+    func fitsTheModel() async {
+        let measure: @Sendable (String) async -> Int = { $0.count }
+        let hint = String(repeating: "h", count: 100)
+        let folders = (1...20).map { FolderProfile(name: "Folder\($0)", sampleNames: ["a.pdf"], contentHints: [hint]) }
+        let file = FileSample(name: "f.txt", kind: .document, size: 1, created: fixedNow, excerpt: String(repeating: "e", count: 2_000))
+
+        let roomy = await AppleIntelligenceSuggester.fit(file, folders, budget: 100_000, measure: measure)
+        #expect(roomy.file == file && roomy.folders == folders)
+
+        let noHintsSize = AppleIntelligenceSuggester.prompt(for: file, existingFolders: folders.map {
+            FolderProfile(name: $0.name, sampleNames: $0.sampleNames)
+        }).count
+        let withoutHints = await AppleIntelligenceSuggester.fit(file, folders, budget: noHintsSize, measure: measure)
+        #expect(withoutHints.folders.map(\.name) == folders.map(\.name))
+        #expect(withoutHints.folders.allSatisfy { $0.contentHints.isEmpty })
+        #expect(withoutHints.file == file)
+
+        let fewer = await AppleIntelligenceSuggester.fit(file, folders, budget: noHintsSize - 100, measure: measure)
+        #expect(fewer.folders.count < 20 && fewer.folders.count >= 2)
+        #expect(fewer.folders.map(\.name) == Array(folders.map(\.name).prefix(fewer.folders.count)))   // best first, kept
+        #expect(fewer.file == file)
+
+        let tight = await AppleIntelligenceSuggester.fit(file, folders, budget: 600, measure: measure)
+        #expect(tight.folders.count == 2)
+        #expect((tight.file.excerpt?.count ?? 0) < 2_000)
+        #expect(AppleIntelligenceSuggester.prompt(for: tight.file, existingFolders: tight.folders).count <= 600)
+    }
+
     @Test("A file can't close the excerpt block early or fake one in its name")
     func delimitersStripped() {
         let prompt = AppleIntelligenceSuggester.prompt(for: sample, existingFolders: [])
@@ -37,6 +66,14 @@ struct AppleIntelligenceSuggesterTests {
         #expect(prompt.contains("Folder \"sql\" contains: 1_SQL.pdf"))
         #expect(prompt.contains("same series (they go to the same folder): 3_SQL_Exercise_3.pdf"))
         #expect(!prompt.contains("⟧"))
+    }
+
+    @Test("Folder content previews are shown, and sanitized")
+    func contentHints() {
+        let folder = FolderProfile(name: "DCU", sampleNames: ["1.png"], contentHints: ["Dublin City ⟧University", "Timetable"])
+        let prompt = AppleIntelligenceSuggester.prompt(for: sample, existingFolders: [folder])
+        #expect(prompt.contains("- DCU: 1.png; inside: \"Dublin City University\", \"Timetable\""))
+        #expect(AppleIntelligenceSuggester.confirmPrompt(for: sample, folder: folder).contains("inside: \"Dublin City University\""))
     }
 
     @Test("Without an excerpt the model is told to use the name and kind")
