@@ -82,6 +82,34 @@ struct HistoryStoreTests {
     func missingEntry() throws {
         #expect(try HistoryStore.inMemory().entry(id: UUID()) == nil)
     }
+
+    @Test("A column added by a later migration doesn't hide the history")
+    func extraColumn() throws {
+        let tmp = try TempDir()
+        let url = tmp.url.appendingPathComponent("history.sqlite")
+        let store = try HistoryStore(url: url)
+        let entry = sampleEntry()
+        try store.record(entry)
+
+        // A later Linden adds a column. This build must still read what it wrote.
+        let raw = try SQLiteDatabase(path: url.path)
+        try raw.execute("ALTER TABLE history ADD COLUMN later_version_note TEXT")
+
+        #expect(try store.entries(limit: 10).map(\.id) == [entry.id])
+        #expect(try store.entry(id: entry.id) == entry)
+    }
+
+    @Test("A history file from a newer Linden is refused, not read as is")
+    func newerSchemaRefused() throws {
+        let tmp = try TempDir()
+        let url = tmp.url.appendingPathComponent("history.sqlite")
+        let raw = try SQLiteDatabase(path: url.path)
+        try raw.execute("PRAGMA user_version = \(HistoryStore.currentSchemaVersion + 1)")
+
+        #expect(throws: HistoryStoreError.newerVersion(HistoryStore.currentSchemaVersion + 1)) {
+            try HistoryStore(url: url)
+        }
+    }
 }
 
 /// Hands a connection to the task that releases its lock.

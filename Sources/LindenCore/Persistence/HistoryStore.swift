@@ -37,11 +37,29 @@ public struct HistoryEntry: Hashable, Sendable, Identifiable {
     }
 }
 
+/// A history file this build can't safely read.
+enum HistoryStoreError: Error, Equatable, CustomStringConvertible {
+    case newerVersion(Int)
+
+    var description: String {
+        switch self {
+        case .newerVersion(let version):
+            return "the history was written by a newer Linden (schema \(version), this build reads "
+                + "\(HistoryStore.currentSchemaVersion)); update Linden or move the file aside"
+        }
+    }
+}
+
 /// Persists history in SQLite. Schema changes are numbered migrations,
 /// tracked with `PRAGMA user_version`.
 public final class HistoryStore {
     static let currentSchemaVersion = 1
     private let database: SQLiteDatabase
+
+    /// Read by name, in this order, so a column added by a later migration
+    /// can't shift what `decode` reads.
+    private static let columns = "id, run_id, date, rule_name, kind, original_path, result_path, "
+        + "device, inode, size, modified_ns, created_folders, status"
 
     /// Opens (creating if needed) the store at `url`. The containing folder
     /// is created readable by the owner only.
@@ -96,6 +114,7 @@ public final class HistoryStore {
             """,
         ]
         var version = try schemaVersion()
+        guard version <= Self.currentSchemaVersion else { throw HistoryStoreError.newerVersion(version) }
         while version < Self.currentSchemaVersion {
             let next = version + 1
             guard let sql = migrations[next] else { throw SQLiteError(code: -1, message: "missing migration \(next)") }
@@ -123,12 +142,14 @@ public final class HistoryStore {
     }
 
     public func entries(limit: Int) throws -> [HistoryEntry] {
-        try database.query("SELECT * FROM history ORDER BY date DESC, rowid DESC LIMIT ?", [.integer(Int64(limit))])
+        try database.query("SELECT \(Self.columns) FROM history ORDER BY date DESC, rowid DESC LIMIT ?",
+                           [.integer(Int64(limit))])
             .compactMap(Self.decode)
     }
 
     public func entry(id: UUID) throws -> HistoryEntry? {
-        try database.query("SELECT * FROM history WHERE id = ?", [.text(id.uuidString)]).first.flatMap(Self.decode)
+        try database.query("SELECT \(Self.columns) FROM history WHERE id = ?", [.text(id.uuidString)])
+            .first.flatMap(Self.decode)
     }
 
     public func markUndone(id: UUID) throws {
@@ -136,7 +157,7 @@ public final class HistoryStore {
                              [.text(HistoryEntry.Status.undone.rawValue), .text(id.uuidString)])
     }
 
-    /// Column order matches the CREATE TABLE above.
+    /// Column order matches `columns` above.
     private static func decode(_ row: [SQLiteValue]) -> HistoryEntry? {
         guard row.count == 13,
               case .text(let id) = row[0], let id = UUID(uuidString: id),
