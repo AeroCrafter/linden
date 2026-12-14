@@ -82,6 +82,41 @@ struct ConditionTests {
         #expect(!matches(.downloadedFrom(site: "dcu.ie"), fakeFile("a.pdf")))
         #expect(!matches(.downloadedFrom(site: "not a site"), fakeFile("a.pdf", downloadSite: "dcu.ie")))
     }
+
+    @Test("Date-added conditions look at when the file arrived in the folder")
+    func dateAdded() {
+        let old = fakeFile("old.pdf", added: daysAgo(40))
+        let recent = fakeFile("new.pdf", added: daysAgo(2))
+        #expect(matches(.addedBefore(daysAgo: 30), old))
+        #expect(!matches(.addedBefore(daysAgo: 30), recent))
+        #expect(matches(.addedWithin(days: 7), recent))
+        #expect(!matches(.addedWithin(days: 7), old))
+    }
+
+    @Test("Created-date conditions")
+    func dateCreated() {
+        let old = fakeFile("old.pdf", created: daysAgo(400))
+        #expect(matches(.createdBefore(daysAgo: 365), old))
+        #expect(!matches(.createdWithin(days: 365), old))
+        #expect(matches(.createdWithin(days: 7), fakeFile("new.pdf", created: daysAgo(1))))
+    }
+
+    @Test("Last-opened conditions")
+    func lastOpened() {
+        let stale = fakeFile("stale.pdf", lastOpened: daysAgo(200))
+        #expect(matches(.openedBefore(daysAgo: 180), stale))
+        #expect(!matches(.openedWithin(days: 180), stale))
+        #expect(matches(.openedWithin(days: 3), fakeFile("fresh.pdf", lastOpened: daysAgo(1))))
+    }
+
+    @Test("A file with no recorded date never matches that condition")
+    func missingDates() {
+        let bare = fakeFile("bare.pdf")
+        #expect(!matches(.addedBefore(daysAgo: 30), bare))
+        #expect(!matches(.addedWithin(days: 30), bare))
+        #expect(!matches(.openedBefore(daysAgo: 30), bare))
+        #expect(!matches(.openedWithin(days: 30), bare))
+    }
 }
 
 @Suite("Rules")
@@ -131,5 +166,19 @@ struct RuleMatchingTests {
         #expect(!rules[1].isEnabled && rules[1].match == .any)
         #expect(rules[1].conditions == [.kindIs(kind: .diskImage)])
         #expect(rules[0].id != rules[1].id)
+    }
+
+    @Test("Date conditions are written the same way the existing ones are")
+    func decodingDates() throws {
+        let json = """
+        [
+          { "name": "Old downloads",
+            "conditions": [ { "addedBefore": { "daysAgo": 30 } }, { "openedWithin": { "days": 180 } },
+                            { "createdBefore": { "daysAgo": 365 } } ],
+            "action": { "trash": {} } }
+        ]
+        """
+        let rules = try JSONDecoder().decode([Rule].self, from: Data(json.utf8))
+        #expect(rules[0].conditions == [.addedBefore(daysAgo: 30), .openedWithin(days: 180), .createdBefore(daysAgo: 365)])
     }
 }

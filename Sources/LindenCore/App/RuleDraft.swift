@@ -20,6 +20,7 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
         case nameContains, nameStartsWith, nameEndsWith, extensionIs, kindIs
         case sizeAtLeast, sizeAtMost, modifiedBefore, modifiedWithin
         case downloadedFrom
+        case addedBefore, addedWithin, createdBefore, createdWithin, openedBefore, openedWithin
 
         public var id: String { rawValue }
 
@@ -35,6 +36,12 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
             case .modifiedBefore: "Last modified more than (days ago)"
             case .modifiedWithin: "Last modified within (days)"
             case .downloadedFrom: "Downloaded from (site)"
+            case .addedBefore: "Added more than (days ago)"
+            case .addedWithin: "Added within (days)"
+            case .createdBefore: "Created more than (days ago)"
+            case .createdWithin: "Created within (days)"
+            case .openedBefore: "Last opened more than (days ago)"
+            case .openedWithin: "Last opened within (days)"
             }
         }
 
@@ -42,7 +49,8 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
             switch self {
             case .nameContains, .nameStartsWith, .nameEndsWith, .extensionIs, .downloadedFrom: .text
             case .kindIs: .kind
-            case .sizeAtLeast, .sizeAtMost, .modifiedBefore, .modifiedWithin: .number
+            case .sizeAtLeast, .sizeAtMost, .modifiedBefore, .modifiedWithin,
+                 .addedBefore, .addedWithin, .createdBefore, .createdWithin, .openedBefore, .openedWithin: .number
             }
         }
     }
@@ -62,17 +70,23 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
     }
 
     init(_ condition: Condition) {
+        let field = condition.editorField
         switch condition {
-        case .nameContains(let text): self.init(field: .nameContains, text: text)
-        case .nameStartsWith(let text): self.init(field: .nameStartsWith, text: text)
-        case .nameEndsWith(let text): self.init(field: .nameEndsWith, text: text)
-        case .extensionIs(let list): self.init(field: .extensionIs, text: list.joined(separator: ", "))
-        case .kindIs(let kind): self.init(field: .kindIs, kind: kind)
-        case .sizeAtLeast(let bytes): self.init(field: .sizeAtLeast, number: Double(bytes) / Self.bytesPerMB)
-        case .sizeAtMost(let bytes): self.init(field: .sizeAtMost, number: Double(bytes) / Self.bytesPerMB)
-        case .modifiedBefore(let days): self.init(field: .modifiedBefore, number: Double(days))
-        case .modifiedWithin(let days): self.init(field: .modifiedWithin, number: Double(days))
-        case .downloadedFrom(let site): self.init(field: .downloadedFrom, text: site)
+        case .nameContains(let text), .nameStartsWith(let text), .nameEndsWith(let text):
+            self.init(field: field, text: text)
+        case .extensionIs(let list):
+            self.init(field: field, text: list.joined(separator: ", "))
+        case .kindIs(let kind):
+            self.init(field: field, kind: kind)
+        case .sizeAtLeast(let bytes), .sizeAtMost(let bytes):
+            self.init(field: field, number: Double(bytes) / Self.bytesPerMB)
+        case .downloadedFrom(let site):
+            self.init(field: field, text: site)
+        case .modifiedBefore(let days), .modifiedWithin(let days),
+             .addedBefore(let days), .addedWithin(let days),
+             .createdBefore(let days), .createdWithin(let days),
+             .openedBefore(let days), .openedWithin(let days):
+            self.init(field: field, number: Double(days))
         }
     }
 
@@ -101,6 +115,12 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
         case .modifiedBefore: return .modifiedBefore(daysAgo: days)
         case .modifiedWithin: return .modifiedWithin(days: days)
         case .downloadedFrom: return .downloadedFrom(site: DownloadSource.site(forTyped: text) ?? text)
+        case .addedBefore: return .addedBefore(daysAgo: days)
+        case .addedWithin: return .addedWithin(days: days)
+        case .createdBefore: return .createdBefore(daysAgo: days)
+        case .createdWithin: return .createdWithin(days: days)
+        case .openedBefore: return .openedBefore(daysAgo: days)
+        case .openedWithin: return .openedWithin(days: days)
         }
     }
 
@@ -116,6 +136,31 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
             return number.isFinite && number >= 0 ? nil : "Condition \(position) needs a number of 0 or more."
         case .kind:
             return nil
+        }
+    }
+}
+
+extension Condition {
+    /// The editor row this condition is edited with. One place, so the draft
+    /// and the rule always name the same thing.
+    var editorField: ConditionDraft.Field {
+        switch self {
+        case .nameContains: .nameContains
+        case .nameStartsWith: .nameStartsWith
+        case .nameEndsWith: .nameEndsWith
+        case .extensionIs: .extensionIs
+        case .kindIs: .kindIs
+        case .sizeAtLeast: .sizeAtLeast
+        case .sizeAtMost: .sizeAtMost
+        case .downloadedFrom: .downloadedFrom
+        case .modifiedBefore: .modifiedBefore
+        case .modifiedWithin: .modifiedWithin
+        case .addedBefore: .addedBefore
+        case .addedWithin: .addedWithin
+        case .createdBefore: .createdBefore
+        case .createdWithin: .createdWithin
+        case .openedBefore: .openedBefore
+        case .openedWithin: .openedWithin
         }
     }
 }

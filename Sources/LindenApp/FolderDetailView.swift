@@ -170,9 +170,21 @@ struct RuleRow: View {
         case .kindIs(let kind): "kind is \(kind.folderName)"
         case .sizeAtLeast(let bytes): "size ≥ \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
         case .sizeAtMost(let bytes): "size ≤ \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
-        case .modifiedBefore(let days): "modified over \(days) days ago"
-        case .modifiedWithin(let days): "modified in the last \(days) days"
+        case .modifiedBefore(let days), .addedBefore(let days), .createdBefore(let days), .openedBefore(let days):
+            "\(Self.dateWord(condition)) over \(days) days ago"
+        case .modifiedWithin(let days), .addedWithin(let days), .createdWithin(let days), .openedWithin(let days):
+            "\(Self.dateWord(condition)) in the last \(days) days"
         case .downloadedFrom(let site): "downloaded from \(site)"
+        }
+    }
+
+    /// Which date a condition talks about, in the words the rest of the UI uses.
+    private static func dateWord(_ condition: Condition) -> String {
+        switch condition {
+        case .addedBefore, .addedWithin: "added"
+        case .createdBefore, .createdWithin: "created"
+        case .openedBefore, .openedWithin: "opened"
+        default: "modified"
         }
     }
 }
