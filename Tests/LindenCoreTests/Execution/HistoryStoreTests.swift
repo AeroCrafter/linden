@@ -15,6 +15,15 @@ func sampleEntry(original: String = "/w/a.pdf", result: String = "/w/Docs/a.pdf"
                  createdFolders: ["/w/Docs"], status: .applied)
 }
 
+/// An entry with a caller-chosen id and run id, so prefix tests can plant
+/// collisions deterministically instead of relying on random UUIDs.
+func controlledEntry(id: UUID, runID: UUID = UUID(), date: Date = fixedNow) -> HistoryEntry {
+    HistoryEntry(id: id, runID: runID, date: date, ruleName: "PDFs", kind: .move,
+                 originalPath: "/w/a.pdf", resultPath: "/w/Docs/a.pdf",
+                 snapshot: FileSnapshot(device: 1, inode: 2, size: 3, modifiedNanoseconds: 4),
+                 createdFolders: [], status: .applied)
+}
+
 @Suite("HistoryStore: every change Linden makes is recorded in SQLite")
 struct HistoryStoreTests {
     @Test("Entries round-trip exactly, including large inode numbers and odd paths")
@@ -81,6 +90,114 @@ struct HistoryStoreTests {
     @Test("An unknown entry is nil, not an error")
     func missingEntry() throws {
         #expect(try HistoryStore.inMemory().entry(id: UUID()) == nil)
+    }
+}
+
+@Suite("HistoryStore: entries and runs can be referenced by id or a unique short prefix")
+struct HistoryReferenceTests {
+    struct Planted {
+        let store: HistoryStore
+        let alpha: HistoryEntry    // unique id prefix
+        let bravo: HistoryEntry    // shares an id prefix with charlie
+        let charlie: HistoryEntry  // shares an id prefix with bravo
+    }
+
+    /// alpha has a unique id; bravo/charlie share an id prefix and a 4-char
+    /// run prefix, but have distinct run ids (and distinct 8-char run prefixes).
+    func plant() throws -> Planted {
+        let store = try HistoryStore.inMemory()
+        let alpha = controlledEntry(id: try #require(UUID(uuidString: "11111111-1111-1111-1111-111111111111")))
+        let bravo = controlledEntry(
+            id: try #require(UUID(uuidString: "00000000-0000-0000-0000-000000000001")),
+            runID: try #require(UUID(uuidString: "2222BBBB-2222-2222-2222-222222222221")))
+        let charlie = controlledEntry(
+            id: try #require(UUID(uuidString: "00000000-0000-0000-0000-000000000002")),
+            runID: try #require(UUID(uuidString: "2222CCCC-2222-2222-2222-222222222222")))
+        try store.record(alpha)
+        try store.record(bravo)
+        try store.record(charlie)
+        return Planted(store: store, alpha: alpha, bravo: bravo, charlie: charlie)
+    }
+
+    @Test("A full entry id resolves to exactly that entry")
+    func fullEntryID() throws {
+        let planted = try plant()
+        #expect(try planted.store.entry(reference: planted.alpha.id.uuidString) == .found(planted.alpha))
+    }
+
+    @Test("A unique 8-character entry prefix resolves")
+    func uniqueEntryPrefix() throws {
+        let planted = try plant()
+        #expect(try planted.store.entry(reference: "11111111") == .found(planted.alpha))
+    }
+
+    @Test("An entry prefix shared by two entries is ambiguous")
+    func ambiguousEntryPrefix() throws {
+        let planted = try plant()
+        #expect(try planted.store.entry(reference: "0000") == .ambiguous)
+    }
+
+    @Test("A longer entry prefix disambiguates")
+    func disambiguatingEntryPrefix() throws {
+        let planted = try plant()
+        let reference = "00000000-0000-0000-0000-000000000002"
+        #expect(try planted.store.entry(reference: reference) == .found(planted.charlie))
+    }
+
+    @Test("An entry prefix with no match is notFound")
+    func missingEntryPrefix() throws {
+        let planted = try plant()
+        #expect(try planted.store.entry(reference: "FFFF") == .notFound)
+    }
+
+    @Test("Entry prefixes shorter than 4 characters are not accepted")
+    func tooShortEntryPrefix() throws {
+        let planted = try plant()
+        #expect(try planted.store.entry(reference: "000") == .notFound)
+    }
+
+    @Test("Garbage that is neither a uuid nor a prefix is notFound")
+    func garbageEntryReference() throws {
+        let planted = try plant()
+        #expect(try planted.store.entry(reference: "not-a-uuid") == .notFound)
+    }
+
+    @Test("entries(runID:) returns every entry of that run, newest first")
+    func entriesByRunID() throws {
+        let planted = try plant()
+        let sibling = controlledEntry(
+            id: try #require(UUID(uuidString: "44444444-4444-4444-4444-444444444444")),
+            runID: planted.bravo.runID, date: fixedNow.addingTimeInterval(60))
+        try planted.store.record(sibling)
+        let found = try planted.store.entries(runID: planted.bravo.runID).map(\.id)
+        #expect(found == [sibling.id, planted.bravo.id])
+    }
+
+    @Test("A run can be referenced by its full id or a unique prefix")
+    func runReferenceFound() throws {
+        let planted = try plant()
+        guard case .found(let byFull) = try planted.store.entries(runReference: planted.bravo.runID.uuidString) else {
+            Issue.record("expected found by full run id"); return
+        }
+        #expect(byFull.map(\.id) == [planted.bravo.id])
+
+        guard case .found(let byPrefix) = try planted.store.entries(runReference: "2222BBBB") else {
+            Issue.record("expected found by run prefix"); return
+        }
+        #expect(byPrefix.map(\.id) == [planted.bravo.id])
+    }
+
+    @Test("A run prefix shared by two runs is ambiguous")
+    func runReferenceAmbiguous() throws {
+        let planted = try plant()
+        #expect(try planted.store.entries(runReference: "2222") == .ambiguous)
+    }
+
+    @Test("An unknown run reference is notFound, and short run prefixes are rejected")
+    func runReferenceMissing() throws {
+        let planted = try plant()
+        #expect(try planted.store.entries(runReference: "9999") == .notFound)
+        #expect(try planted.store.entries(runReference: "999") == .notFound)
     }
 }
 

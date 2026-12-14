@@ -34,7 +34,22 @@ public enum UndoError: Error, Hashable, Sendable {
     case fileChanged
     case originalOccupied
     case originalFolderMissing
+    /// A short prefix matched more than one entry or run.
+    case ambiguous
     case io(String)
+}
+
+/// Outcome of undoing a whole run: which entries were reversed and which
+/// could not be (kept applied, with the reason).
+public struct RunUndoReport: Sendable, Hashable {
+    public let runID: UUID?
+    public let undone: [UUID]
+    public let failed: [UUID: UndoError]
+    public init(runID: UUID?, undone: [UUID], failed: [UUID: UndoError]) {
+        self.runID = runID
+        self.undone = undone
+        self.failed = failed
+    }
 }
 
 /// Carries out a `Plan` and reverses past changes. Every step re-checks the
@@ -229,6 +244,49 @@ public final class PlanRunner {
             try history.markUndone(id: id)
         } catch {
             throw .io("file restored, but history could not be updated: \(error)")
+        }
+    }
+
+    /// Reverses one entry referenced by its full id or a short unique prefix.
+    public func undo(_ reference: String) throws(UndoError) {
+        let match: HistoryStore.HistoryReferenceMatch
+        do {
+            match = try history.entry(reference: reference)
+        } catch {
+            throw .io(String(describing: error))
+        }
+        switch match {
+        case .found(let entry): try undo(entry.id)
+        case .notFound: throw .notFound
+        case .ambiguous: throw .ambiguous
+        }
+    }
+
+    /// Reverses every still-applied entry in a run, referenced by the run's
+    /// full id or a short unique prefix. Entries that can't be safely undone
+    /// are reported in `failed` and left applied; the rest are undone.
+    public func undoRun(_ reference: String) throws(UndoError) -> RunUndoReport {
+        let match: HistoryStore.RunReferenceMatch
+        do {
+            match = try history.entries(runReference: reference)
+        } catch {
+            throw .io(String(describing: error))
+        }
+        switch match {
+        case .notFound: throw .notFound
+        case .ambiguous: throw .ambiguous
+        case .found(let entries):
+            var undone: [UUID] = []
+            var failed: [UUID: UndoError] = [:]
+            for entry in entries where entry.status == .applied {
+                do throws(UndoError) {
+                    try undo(entry.id)
+                    undone.append(entry.id)
+                } catch {
+                    failed[entry.id] = error
+                }
+            }
+            return RunUndoReport(runID: entries.first?.runID, undone: undone, failed: failed)
         }
     }
 }
