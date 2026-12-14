@@ -11,7 +11,7 @@ import LindenCore
 //   linden watch <folder> <rules.json> --yes     keep doing it as files arrive (Ctrl-C to stop)
 //   linden suggest <folder> <rules.json>         ask Apple Intelligence about unmatched files (changes nothing)
 //   linden history [count]                       list recent changes
-//   linden undo <entry-id>                       reverse one change, if still safe
+//   linden undo [--run] <id-or-prefix>          reverse one change, or a whole run with --run
 //   linden check-name <root> <folder-name>       check a folder name against the safety rules
 //
 // History lives in ~/Library/Application Support/Linden/history.sqlite,
@@ -32,7 +32,7 @@ func usage() -> Never {
       linden watch <folder> <rules.json> --yes
       linden suggest <folder> <rules.json>
       linden history [count]
-      linden undo <entry-id>
+      linden undo [--run] <id-or-prefix>
       linden check-name <root-folder> <folder-name>
 
     """
@@ -84,6 +84,10 @@ let timestamp: DateFormatter = {
     return formatter
 }()
 
+/// The first 8 characters of an id — unique enough in practice and accepted
+/// by `undo`. This is what `run` and `watch` print next to each change.
+func shortID(_ id: UUID) -> String { String(id.uuidString.prefix(8)) }
+
 switch (arguments.first, arguments.count) {
 case ("dry-run", 3):
     let (root, plan) = makePlan(folder: arguments[1], rulesPath: arguments[2])
@@ -99,12 +103,15 @@ case ("run", 3), ("run", 4):
     print("Ran rules on \(root.path)\n")
     for entry in report.applied {
         let verb = entry.kind == .move ? "moved  " : "trashed"
-        print("  \(verb) \((entry.originalPath as NSString).lastPathComponent)  →  \(entry.resultPath)")
+        print("  \(verb) \((entry.originalPath as NSString).lastPathComponent)  →  \(entry.resultPath)  [\(shortID(entry.id))]")
     }
     for failure in report.failures {
         print("  failed \(failure.source.lastPathComponent)  (\(failure.reason.explanation))")
     }
-    print("\n\(report.applied.count) done, \(report.failures.count) failed. Undo any change with `linden undo <id>`; see `linden history`.")
+    let runSummary = report.applied.first.map { " Run \(shortID($0.runID))." } ?? ""
+    let hint = "Undo one change with `linden undo <id>` (a short prefix works), "
+               + "or the whole run with `linden undo --run <run-id>`; see `linden history`."
+    print("\n\(report.applied.count) done, \(report.failures.count) failed.\(runSummary) \(hint)")
     if !report.failures.isEmpty { exit(1) }
 
 case ("watch", 3), ("watch", 4):
@@ -122,7 +129,10 @@ case ("watch", 3), ("watch", 4):
         for entry in report.applied {
             let verb = entry.kind == .move ? "moved  " : "trashed"
             let name = (entry.originalPath as NSString).lastPathComponent
-            print("\(timestamp.string(from: entry.date))  \(verb) \(name)  →  \(entry.resultPath)")
+            print("\(timestamp.string(from: entry.date))  \(verb) \(name)  →  \(entry.resultPath)  [\(shortID(entry.id))]")
+        }
+        if let runID = report.applied.first?.runID {
+            print("  → undo this run: linden undo --run \(shortID(runID))")
         }
         for failure in report.failures {
             print("failed \(failure.source.lastPathComponent)  (\(failure.reason.explanation))")
@@ -206,13 +216,32 @@ case ("history", 1), ("history", 2):
               + "\(entry.originalPath)  →  \(entry.resultPath)\(status)")
     }
 
-case ("undo", 2):
-    guard let id = UUID(uuidString: arguments[1]) else { fail("not an entry id: \(arguments[1])", code: 64) }
-    do throws(UndoError) {
-        try PlanRunner(history: openHistory()).undo(id)
-        print("Undone.")
-    } catch {
-        fail("cannot undo: \(error.explanation)")
+case ("undo", 2), ("undo", 3):
+    let runner = PlanRunner(history: openHistory())
+    if arguments[1] == "--run" {
+        guard arguments.count == 3 else { fail("usage: linden undo --run <run-id-or-prefix>", code: 64) }
+        do throws(UndoError) {
+            let result = try runner.undoRun(arguments[2])
+            if result.failed.isEmpty {
+                print("Undone \(result.undone.count) change(s) from run \(result.runID.map { shortID($0) } ?? "?").")
+            } else {
+                print("Undone \(result.undone.count), could not undo \(result.failed.count):")
+                for (id, error) in result.failed {
+                    print("  \(shortID(id)): \(error.explanation)")
+                }
+                exit(1)
+            }
+        } catch {
+            fail("cannot undo run: \(error.explanation)")
+        }
+    } else {
+        guard arguments.count == 2 else { fail("usage: linden undo [--run] <id-or-prefix>", code: 64) }
+        do throws(UndoError) {
+            try runner.undo(arguments[1])
+            print("Undone.")
+        } catch {
+            fail("cannot undo: \(error.explanation)")
+        }
     }
 
 case ("check-name", 3):

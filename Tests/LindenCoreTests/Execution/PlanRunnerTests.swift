@@ -258,4 +258,88 @@ struct UndoTests {
         #expect(try fixture.contents(original) == "keep me")
         #expect(!fixture.exists(fixture.trash.appendingPathComponent("cache.tmp")))
     }
+
+    @Test("Undo accepts the entry's full id or a unique short prefix")
+    func undoByReference() throws {
+        let fixture = try ExecutionFixture()
+        let original = try fixture.write("a.pdf", "data")
+        let entry = try runOnce(fixture)
+
+        try fixture.runner.undo(String(entry.id.uuidString.prefix(8)))
+        #expect(try fixture.contents(original) == "data")
+        #expect(try fixture.store.entry(id: entry.id)?.status == .undone)
+    }
+
+    @Test("Undo of an unknown prefix is refused")
+    func undoUnknownPrefix() throws {
+        let fixture = try ExecutionFixture()
+        #expect(throws: UndoError.notFound) { try fixture.runner.undo("FFFFFFFF") }
+    }
+
+    @Test("Undo refuses an ambiguous prefix without touching files")
+    func undoAmbiguousPrefix() throws {
+        let store = try HistoryStore.inMemory()
+        let runner = PlanRunner(history: store)
+        // Two entries whose ids share an 8-character prefix.
+        try store.record(controlledEntry(id: try #require(UUID(uuidString: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"))))
+        try store.record(controlledEntry(id: try #require(UUID(uuidString: "AAAAAAAA-AAAA-AAAA-AAAA-BBBBBBBBBBBB"))))
+        #expect(throws: UndoError.ambiguous) { try runner.undo("AAAAAAAA") }
+    }
+
+    @Test("undoRun reverses every applied entry in a run, by full id or prefix")
+    func undoRunReversesAll() throws {
+        let fixture = try ExecutionFixture()
+        let alpha = try fixture.write("a.pdf", "A")
+        let bravo = try fixture.write("b.pdf", "B")
+        let report = fixture.runner.execute(try fixture.plan())
+        #expect(report.applied.count == 2)
+        let runID = try #require(report.applied.first?.runID)
+
+        let result = try fixture.runner.undoRun(String(runID.uuidString.prefix(8)))
+        #expect(result.runID == runID)
+        #expect(result.undone.count == 2)
+        #expect(result.failed.isEmpty)
+        #expect(try fixture.contents(alpha) == "A")
+        #expect(try fixture.contents(bravo) == "B")
+        for entry in report.applied {
+            #expect(try fixture.store.entry(id: entry.id)?.status == .undone)
+        }
+    }
+
+    @Test("undoRun reports entries that could not be undone and undoes the rest")
+    func undoRunReportsFailures() throws {
+        let fixture = try ExecutionFixture()
+        try fixture.write("a.pdf", "A")
+        try fixture.write("b.pdf", "B")
+        let report = fixture.runner.execute(try fixture.plan())
+        let runID = try #require(report.applied.first?.runID)
+        let first = report.applied[0]
+        try Data("edited".utf8).write(to: URL(fileURLWithPath: first.resultPath))
+
+        let result = try fixture.runner.undoRun(runID.uuidString)
+        #expect(result.undone.count == 1)
+        #expect(result.failed[first.id] == .fileChanged)
+        // The failed entry stays applied, the other is undone.
+        #expect(try fixture.store.entry(id: first.id)?.status == .applied)
+        #expect(try fixture.store.entry(id: report.applied[1].id)?.status == .undone)
+    }
+
+    @Test("undoRun of an unknown run is refused")
+    func undoRunUnknown() throws {
+        let fixture = try ExecutionFixture()
+        #expect(throws: UndoError.notFound) { try fixture.runner.undoRun("FFFFFFFF") }
+    }
+
+    @Test("undoRun of an ambiguous run prefix is refused before touching files")
+    func undoRunAmbiguous() throws {
+        let store = try HistoryStore.inMemory()
+        let runner = PlanRunner(history: store)
+        let run1 = try #require(UUID(uuidString: "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"))
+        let run2 = try #require(UUID(uuidString: "BBBBBBBB-BBBB-BBBB-BBBB-CCCCCCCCCCCC"))
+        let entryID1 = try #require(UUID(uuidString: "11111111-1111-1111-1111-111111111111"))
+        let entryID2 = try #require(UUID(uuidString: "22222222-2222-2222-2222-222222222222"))
+        try store.record(controlledEntry(id: entryID1, runID: run1))
+        try store.record(controlledEntry(id: entryID2, runID: run2))
+        #expect(throws: UndoError.ambiguous) { try runner.undoRun("BBBBBBBB") }
+    }
 }

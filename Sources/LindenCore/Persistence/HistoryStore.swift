@@ -131,6 +131,72 @@ public final class HistoryStore {
         try database.query("SELECT * FROM history WHERE id = ?", [.text(id.uuidString)]).first.flatMap(Self.decode)
     }
 
+    /// The outcome of looking up an entry by a user-supplied reference.
+    public enum HistoryReferenceMatch: Sendable, Equatable {
+        case found(HistoryEntry)
+        case notFound
+        /// More than one entry starts with this prefix; use a longer one.
+        case ambiguous
+    }
+
+    /// Resolves a full entry id, or a short unique prefix of one. Prefixes
+    /// shorter than 4 characters are rejected to avoid accidental matches.
+    public func entry(reference: String) throws -> HistoryReferenceMatch {
+        if let id = UUID(uuidString: reference) {
+            return try entry(id: id).map { .found($0) } ?? .notFound
+        }
+        guard reference.count >= 4 else { return .notFound }
+        let matches = try database.query(
+            "SELECT * FROM history WHERE lower(id) LIKE ? ORDER BY date DESC, rowid DESC LIMIT 2",
+            [.text(reference.lowercased() + "%")]
+        ).compactMap(Self.decode)
+        switch matches.count {
+        case 0: return .notFound
+        case 1: return .found(matches[0])
+        default: return .ambiguous
+        }
+    }
+
+    /// Every entry belonging to one run, newest first.
+    public func entries(runID: UUID) throws -> [HistoryEntry] {
+        try database.query(
+            "SELECT * FROM history WHERE run_id = ? ORDER BY date DESC, rowid DESC",
+            [.text(runID.uuidString)]
+        ).compactMap(Self.decode)
+    }
+
+    /// The outcome of looking up a run's entries by a user-supplied reference.
+    public enum RunReferenceMatch: Sendable, Equatable {
+        case found([HistoryEntry])
+        case notFound
+        /// More than one run starts with this prefix; use a longer one.
+        case ambiguous
+    }
+
+    /// Resolves a run by its full id or a short unique prefix, returning the
+    /// entries in that run (newest first). Prefixes shorter than 4 characters
+    /// are rejected.
+    public func entries(runReference: String) throws -> RunReferenceMatch {
+        if let runID = UUID(uuidString: runReference) {
+            let result = try entries(runID: runID)
+            return result.isEmpty ? .notFound : .found(result)
+        }
+        guard runReference.count >= 4 else { return .notFound }
+        let rows = try database.query(
+            "SELECT DISTINCT run_id FROM history WHERE lower(run_id) LIKE ? LIMIT 2",
+            [.text(runReference.lowercased() + "%")]
+        )
+        let runIDs = rows.compactMap { row -> UUID? in
+            guard case .text(let value) = row.first else { return nil }
+            return UUID(uuidString: value)
+        }
+        switch runIDs.count {
+        case 0: return .notFound
+        case 1: return try .found(entries(runID: runIDs[0]))
+        default: return .ambiguous
+        }
+    }
+
     public func markUndone(id: UUID) throws {
         try database.execute("UPDATE history SET status = ? WHERE id = ?",
                              [.text(HistoryEntry.Status.undone.rawValue), .text(id.uuidString)])
