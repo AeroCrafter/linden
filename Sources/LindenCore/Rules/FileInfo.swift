@@ -25,9 +25,14 @@ public struct FileInfo: Hashable, Sendable {
     /// (see `DownloadSource`). Read with the rest of the entry, so conditions
     /// stay pure.
     public let downloadSite: String?
+    /// When the file arrived in its folder, if the volume records it.
+    public let added: Date?
+    /// When the file was last opened, if the system knows.
+    public let lastOpened: Date?
 
     public init(url: URL, type: EntryType, size: Int64, created: Date, modified: Date, isBusy: Bool,
-                snapshot: FileSnapshot? = nil, downloadSite: String? = nil) {
+                snapshot: FileSnapshot? = nil, downloadSite: String? = nil,
+                added: Date? = nil, lastOpened: Date? = nil) {
         self.url = url
         self.type = type
         self.size = size
@@ -36,6 +41,8 @@ public struct FileInfo: Hashable, Sendable {
         self.isBusy = isBusy
         self.snapshot = snapshot
         self.downloadSite = downloadSite
+        self.added = added
+        self.lastOpened = lastOpened
     }
 
     /// Full file name, including the extension.
@@ -51,6 +58,7 @@ public struct FileInfo: Hashable, Sendable {
         let keys: Set<URLResourceKey> = [
             .isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey,
             .fileSizeKey, .creationDateKey, .contentModificationDateKey,
+            .addedToDirectoryDateKey, .contentAccessDateKey,
         ]
         let values = try url.resourceValues(forKeys: keys)
         let type: EntryType
@@ -72,7 +80,9 @@ public struct FileInfo: Hashable, Sendable {
             modified: values.contentModificationDate ?? created,
             isBusy: type == .regularFile && FileReadiness.isBusy(url, created: created, size: values.fileSize ?? 0),
             snapshot: type == .regularFile ? FileSnapshot.take(url) : nil,
-            downloadSite: type == .regularFile ? DownloadSource.site(of: url) : nil
+            downloadSite: type == .regularFile ? DownloadSource.site(of: url) : nil,
+            added: values.addedToDirectoryDate,
+            lastOpened: values.contentAccessDate
         )
     }
 }

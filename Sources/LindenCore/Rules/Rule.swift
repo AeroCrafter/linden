@@ -18,6 +18,14 @@ public enum Condition: Codable, Hashable, Sendable {
     /// Downloaded from a site, matched on its registrable domain, so
     /// "loop.dcu.ie" matches "dcu.ie". Files with no download record never match.
     case downloadedFrom(site: String)
+    /// When the file arrived in the watched folder ("date added" in Finder).
+    case addedBefore(daysAgo: Int)
+    case addedWithin(days: Int)
+    case createdBefore(daysAgo: Int)
+    case createdWithin(days: Int)
+    /// When the file was last opened, as the system recorded it.
+    case openedBefore(daysAgo: Int)
+    case openedWithin(days: Int)
 
     public func matches(_ file: FileInfo, now: Date) -> Bool {
         switch self {
@@ -32,13 +40,25 @@ public enum Condition: Codable, Hashable, Sendable {
             return file.size >= bytes
         case .sizeAtMost(let bytes):
             return file.size <= bytes
-        case .modifiedBefore(let days):
-            return file.modified < now.addingTimeInterval(-Double(days) * 86_400)
-        case .modifiedWithin(let days):
-            return file.modified >= now.addingTimeInterval(-Double(days) * 86_400)
+        case .modifiedBefore(let days), .addedBefore(let days), .createdBefore(let days), .openedBefore(let days):
+            return date(in: file).map { $0 < now.addingTimeInterval(-Double(days) * 86_400) } ?? false
+        case .modifiedWithin(let days), .addedWithin(let days), .createdWithin(let days), .openedWithin(let days):
+            return date(in: file).map { $0 >= now.addingTimeInterval(-Double(days) * 86_400) } ?? false
         case .downloadedFrom(let site):
             guard let wanted = DownloadSource.site(forTyped: site) else { return false }
             return file.downloadSite == wanted
+        }
+    }
+
+    /// The date this condition compares. A file with no recorded date never
+    /// matches, so an unopened file doesn't count as "opened recently".
+    private func date(in file: FileInfo) -> Date? {
+        switch self {
+        case .modifiedBefore, .modifiedWithin: file.modified
+        case .addedBefore, .addedWithin: file.added
+        case .createdBefore, .createdWithin: file.created
+        case .openedBefore, .openedWithin: file.lastOpened
+        default: nil
         }
     }
 

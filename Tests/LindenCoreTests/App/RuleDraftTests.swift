@@ -21,6 +21,11 @@ struct RuleDraftTests {
              action: .moveToFolder(path: "/Volumes/Backup", subfolderTemplate: nil)),
         Rule(name: "Downloads", conditions: [.downloadedFrom(site: "dcu.ie")],
              action: .moveToSubfolder(template: "DCU")),
+        Rule(name: "Older than a month", conditions: [.addedBefore(daysAgo: 30), .modifiedWithin(days: 7)],
+             action: .trash),
+        Rule(name: "Never opened", match: .any,
+             conditions: [.openedBefore(daysAgo: 180), .createdBefore(daysAgo: 365), .openedWithin(days: 1)],
+             action: .moveToSubfolder(template: "Old")),
     ])
     func roundTrip(rule: Rule) throws {
         #expect(try RuleDraft(rule).makeRule() == rule)
@@ -56,6 +61,25 @@ struct RuleDraftTests {
         draft.conditions[0].text = "not a site"
         #expect(draft.problems.contains("Condition 1 needs a site like dcu.ie."))
         #expect(throws: RuleDraftError.self) { try draft.makeRule() }
+    }
+
+    @Test("Date rows are named for the date they look at")
+    func dateTitles() {
+        #expect(ConditionDraft.Field.addedBefore.title == "Added more than (days ago)")
+        #expect(ConditionDraft.Field.addedWithin.title == "Added within (days)")
+        #expect(ConditionDraft.Field.openedBefore.title == "Last opened more than (days ago)")
+        #expect(ConditionDraft.Field.openedWithin.title == "Last opened within (days)")
+        #expect(ConditionDraft.Field.createdBefore.input == .number)
+    }
+
+    @Test("A date row needs a number of days")
+    func dateProblem() {
+        var draft = RuleDraft()
+        draft.name = "Old"
+        draft.conditions[0].field = .addedBefore
+        draft.conditions[0].number = -1
+        draft.actionKind = .trash
+        #expect(draft.problems.contains("Condition 1 needs a number of 0 or more."))
     }
 
     @Test("Problems are explained in plain words")

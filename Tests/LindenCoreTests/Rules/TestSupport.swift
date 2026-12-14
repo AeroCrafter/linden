@@ -24,8 +24,10 @@ func fakeFile(_ name: String,
               modified: Date = fixedNow,
               type: FileInfo.EntryType = .regularFile,
               isBusy: Bool = false,
-              downloadSite: String? = nil) -> FileInfo {
+              downloadSite: String? = nil,
+              added: Date? = nil,
+              lastOpened: Date? = nil) -> FileInfo {
     FileInfo(url: URL(fileURLWithPath: directory).appendingPathComponent(name),
              type: type, size: size, created: created, modified: modified, isBusy: isBusy,
-             downloadSite: downloadSite)
+             downloadSite: downloadSite, added: added, lastOpened: lastOpened)
 }
