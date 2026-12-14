@@ -21,9 +21,13 @@ public struct FileInfo: Hashable, Sendable {
     public let isBusy: Bool
     /// Identity and state on disk, for regular files read from disk.
     public let snapshot: FileSnapshot?
+    /// The site the file was downloaded from, if the browser recorded one
+    /// (see `DownloadSource`). Read with the rest of the entry, so conditions
+    /// stay pure.
+    public let downloadSite: String?
 
     public init(url: URL, type: EntryType, size: Int64, created: Date, modified: Date, isBusy: Bool,
-                snapshot: FileSnapshot? = nil) {
+                snapshot: FileSnapshot? = nil, downloadSite: String? = nil) {
         self.url = url
         self.type = type
         self.size = size
@@ -31,6 +35,7 @@ public struct FileInfo: Hashable, Sendable {
         self.modified = modified
         self.isBusy = isBusy
         self.snapshot = snapshot
+        self.downloadSite = downloadSite
     }
 
     /// Full file name, including the extension.
@@ -66,7 +71,8 @@ public struct FileInfo: Hashable, Sendable {
             created: created,
             modified: values.contentModificationDate ?? created,
             isBusy: type == .regularFile && FileReadiness.isBusy(url, created: created, size: values.fileSize ?? 0),
-            snapshot: type == .regularFile ? FileSnapshot.take(url) : nil
+            snapshot: type == .regularFile ? FileSnapshot.take(url) : nil,
+            downloadSite: type == .regularFile ? DownloadSource.site(of: url) : nil
         )
     }
 }

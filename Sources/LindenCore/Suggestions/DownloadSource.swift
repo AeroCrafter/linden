@@ -32,6 +32,16 @@ enum DownloadSource {
         return nil
     }
 
+    /// The registrable site for text a user typed in a rule: a bare host
+    /// ("dcu.ie"), a subdomain ("loop.dcu.ie"), or a full URL.
+    static func site(forTyped text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.contains("://") else { return site(forHost: trimmed) }
+        guard let url = URL(string: trimmed), let host = url.host() else { return nil }
+        return site(forHost: host)
+    }
+
     static func site(forHost host: String) -> String? {
         let host = host.lowercased()
         guard host.count <= 253,

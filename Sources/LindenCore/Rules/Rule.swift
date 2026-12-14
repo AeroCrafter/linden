@@ -15,15 +15,14 @@ public enum Condition: Codable, Hashable, Sendable {
     case sizeAtMost(bytes: Int64)
     case modifiedBefore(daysAgo: Int)
     case modifiedWithin(days: Int)
+    /// Downloaded from a site, matched on its registrable domain, so
+    /// "loop.dcu.ie" matches "dcu.ie". Files with no download record never match.
+    case downloadedFrom(site: String)
 
     public func matches(_ file: FileInfo, now: Date) -> Bool {
         switch self {
-        case .nameContains(let text):
-            return Self.find(text, in: file.baseName, options: [])
-        case .nameStartsWith(let text):
-            return Self.find(text, in: file.baseName, options: .anchored)
-        case .nameEndsWith(let text):
-            return Self.find(text, in: file.baseName, options: [.anchored, .backwards])
+        case .nameContains(let text), .nameStartsWith(let text), .nameEndsWith(let text):
+            return Self.find(text, in: file.baseName, options: nameComparisonOptions)
         case .extensionIs(let extensions):
             let wanted = Set(extensions.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased() })
             return !file.fileExtension.isEmpty && wanted.contains(file.fileExtension)
@@ -37,6 +36,18 @@ public enum Condition: Codable, Hashable, Sendable {
             return file.modified < now.addingTimeInterval(-Double(days) * 86_400)
         case .modifiedWithin(let days):
             return file.modified >= now.addingTimeInterval(-Double(days) * 86_400)
+        case .downloadedFrom(let site):
+            guard let wanted = DownloadSource.site(forTyped: site) else { return false }
+            return file.downloadSite == wanted
+        }
+    }
+
+    /// How a name condition compares: anywhere, at the start, or at the end.
+    private var nameComparisonOptions: String.CompareOptions {
+        switch self {
+        case .nameStartsWith: .anchored
+        case .nameEndsWith: [.anchored, .backwards]
+        default: []
         }
     }
 

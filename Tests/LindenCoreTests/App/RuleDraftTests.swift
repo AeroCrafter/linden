@@ -19,6 +19,8 @@ struct RuleDraftTests {
              action: .moveToFolder(path: "~/Archive", subfolderTemplate: "{year}")),
         Rule(name: "No subfolder", conditions: [.extensionIs(anyOf: ["zip"])],
              action: .moveToFolder(path: "/Volumes/Backup", subfolderTemplate: nil)),
+        Rule(name: "Downloads", conditions: [.downloadedFrom(site: "dcu.ie")],
+             action: .moveToSubfolder(template: "DCU")),
     ])
     func roundTrip(rule: Rule) throws {
         #expect(try RuleDraft(rule).makeRule() == rule)
@@ -39,6 +41,21 @@ struct RuleDraftTests {
         draft.conditions[0].text = " .JPG, png,, heic "
         draft.actionKind = .trash
         #expect(try draft.makeRule().conditions == [.extensionIs(anyOf: ["jpg", "png", "heic"])])
+    }
+
+    @Test("A download condition is typed as a site and saved as its registrable domain")
+    func downloadCondition() throws {
+        #expect(ConditionDraft.Field.downloadedFrom.title == "Downloaded from (site)")
+        var draft = RuleDraft()
+        draft.name = "DCU"
+        draft.conditions[0].field = .downloadedFrom
+        draft.conditions[0].text = " HTTPS://loop.dcu.ie/pluginfile.php "
+        draft.actionKind = .trash
+        #expect(try draft.makeRule().conditions == [.downloadedFrom(site: "dcu.ie")])
+
+        draft.conditions[0].text = "not a site"
+        #expect(draft.problems.contains("Condition 1 needs a site like dcu.ie."))
+        #expect(throws: RuleDraftError.self) { try draft.makeRule() }
     }
 
     @Test("Problems are explained in plain words")

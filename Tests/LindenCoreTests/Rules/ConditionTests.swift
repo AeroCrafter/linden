@@ -65,6 +65,23 @@ struct ConditionTests {
         #expect(matches(.modifiedWithin(days: 7), recent))
         #expect(!matches(.modifiedWithin(days: 7), old))
     }
+
+    @Test("Download conditions match the site the file came from, however it is written")
+    func downloadSite() {
+        let file = fakeFile("a.pdf", downloadSite: "dcu.ie")
+        #expect(matches(.downloadedFrom(site: "dcu.ie"), file))
+        #expect(matches(.downloadedFrom(site: "DCU.IE"), file))
+        #expect(matches(.downloadedFrom(site: "loop.dcu.ie"), file))          // a subdomain is the same site
+        #expect(matches(.downloadedFrom(site: " https://loop.dcu.ie/x "), file))
+        #expect(!matches(.downloadedFrom(site: "github.com"), file))
+        #expect(!matches(.downloadedFrom(site: ""), file))                    // a half-written rule matches nothing
+    }
+
+    @Test("A file with no download record never matches a download condition")
+    func noDownloadRecord() {
+        #expect(!matches(.downloadedFrom(site: "dcu.ie"), fakeFile("a.pdf")))
+        #expect(!matches(.downloadedFrom(site: "not a site"), fakeFile("a.pdf", downloadSite: "dcu.ie")))
+    }
 }
 
 @Suite("Rules")

@@ -99,6 +99,14 @@ struct ConditionRow: View {
     @Binding var condition: ConditionDraft
     let onRemove: () -> Void
 
+    private var prompt: String {
+        switch condition.field {
+        case .extensionIs: "pdf, jpg"
+        case .downloadedFrom: "dcu.ie"
+        default: "invoice"
+        }
+    }
+
     var body: some View {
         HStack {
             Picker("Condition", selection: $condition.field) {
@@ -109,8 +117,7 @@ struct ConditionRow: View {
 
             switch condition.field.input {
             case .text:
-                TextField("Value", text: $condition.text,
-                          prompt: Text(condition.field == .extensionIs ? "pdf, jpg" : "invoice"))
+                TextField("Value", text: $condition.text, prompt: Text(prompt))
                     .labelsHidden()
             case .number:
                 TextField("Value", value: $condition.number, format: .number)
