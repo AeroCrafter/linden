@@ -172,6 +172,7 @@ struct RuleRow: View {
         case .sizeAtMost(let bytes): "size ≤ \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
         case .modifiedBefore(let days): "modified over \(days) days ago"
         case .modifiedWithin(let days): "modified in the last \(days) days"
+        case .downloadedFrom(let site): "downloaded from \(site)"
         }
     }
 }

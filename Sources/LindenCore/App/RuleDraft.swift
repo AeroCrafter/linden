@@ -19,6 +19,7 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
     public enum Field: String, CaseIterable, Identifiable, Sendable {
         case nameContains, nameStartsWith, nameEndsWith, extensionIs, kindIs
         case sizeAtLeast, sizeAtMost, modifiedBefore, modifiedWithin
+        case downloadedFrom
 
         public var id: String { rawValue }
 
@@ -33,12 +34,13 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
             case .sizeAtMost: "Size is at most (MB)"
             case .modifiedBefore: "Last modified more than (days ago)"
             case .modifiedWithin: "Last modified within (days)"
+            case .downloadedFrom: "Downloaded from (site)"
             }
         }
 
         public var input: ConditionInput {
             switch self {
-            case .nameContains, .nameStartsWith, .nameEndsWith, .extensionIs: .text
+            case .nameContains, .nameStartsWith, .nameEndsWith, .extensionIs, .downloadedFrom: .text
             case .kindIs: .kind
             case .sizeAtLeast, .sizeAtMost, .modifiedBefore, .modifiedWithin: .number
             }
@@ -70,6 +72,7 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
         case .sizeAtMost(let bytes): self.init(field: .sizeAtMost, number: Double(bytes) / Self.bytesPerMB)
         case .modifiedBefore(let days): self.init(field: .modifiedBefore, number: Double(days))
         case .modifiedWithin(let days): self.init(field: .modifiedWithin, number: Double(days))
+        case .downloadedFrom(let site): self.init(field: .downloadedFrom, text: site)
         }
     }
 
@@ -97,6 +100,7 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
         case .sizeAtMost: return .sizeAtMost(bytes: bytes)
         case .modifiedBefore: return .modifiedBefore(daysAgo: days)
         case .modifiedWithin: return .modifiedWithin(days: days)
+        case .downloadedFrom: return .downloadedFrom(site: DownloadSource.site(forTyped: text) ?? text)
         }
     }
 
@@ -104,6 +108,8 @@ public struct ConditionDraft: Identifiable, Equatable, Sendable {
         switch field.input {
         case .text where field == .extensionIs:
             return extensions.isEmpty ? "Condition \(position) needs at least one extension." : nil
+        case .text where field == .downloadedFrom:
+            return DownloadSource.site(forTyped: text) == nil ? "Condition \(position) needs a site like dcu.ie." : nil
         case .text:
             return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Condition \(position) needs some text." : nil
         case .number:

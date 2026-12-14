@@ -73,6 +73,28 @@ struct DownloadSourceTests {
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
         #expect(DownloadSource.site(of: link) == nil)
     }
+
+    @Test("A site typed in a rule may be a host, a subdomain, or a full URL", arguments: [
+        ("dcu.ie", "dcu.ie"), ("DCU.IE", "dcu.ie"), ("loop.dcu.ie", "dcu.ie"),
+        ("https://loop.dcu.ie/pluginfile.php", "dcu.ie"), ("  www.example.co.uk  ", "example.co.uk"),
+    ])
+    func typedSite(text: String, site: String) {
+        #expect(DownloadSource.site(forTyped: text) == site)
+    }
+
+    @Test("Typed text that isn't a site is rejected", arguments: ["", "   ", "not a site", "localhost"])
+    func typedRejects(text: String) {
+        #expect(DownloadSource.site(forTyped: text) == nil)
+    }
+
+    @Test("A scanned file carries the site it was downloaded from")
+    func fileInfoCarriesSite() throws {
+        try setWhereFroms(file, ["https://loop.dcu.ie/a.pdf"])
+        #expect(try FileInfo.read(file).downloadSite == "dcu.ie")
+        let plain = tmp.url.appendingPathComponent("b.pdf")
+        try Data("x".utf8).write(to: plain)
+        #expect(try FileInfo.read(plain).downloadSite == nil)
+    }
 }
 
 @Suite("SuggestionIndex: remembered answers, so suggestions are quick and stable")
