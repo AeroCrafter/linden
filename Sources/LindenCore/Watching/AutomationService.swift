@@ -163,7 +163,7 @@ public final class AutomationService: @unchecked Sendable {
     private func startPeriodicChecks() {
         guard periodicTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + periodicInterval, repeating: periodicInterval, leeway: .seconds(60))
+        timer.schedule(wallDeadline: .now() + periodicInterval, repeating: periodicInterval, leeway: .seconds(60))
         timer.setEventHandler { [weak self] in
             guard let self, isRunning else { return }
             if automation.markPeriodicCheck(now: Date()) { scheduleTick() }
